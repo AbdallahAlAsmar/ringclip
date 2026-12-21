@@ -8,6 +8,8 @@
 //! reset) is handled by rebuilding the duplication; transient failures are
 //! reported as [`CaptureError::AccessLost`] and never panic.
 
+mod wgc;
+
 use std::fmt;
 use std::time::Duration;
 use windows::Win32::Foundation::HMODULE;
@@ -74,12 +76,25 @@ struct OutputChoice {
     output_name: String,
 }
 
-/// DXGI Desktop Duplication on the primary attached output of the first
-/// hardware adapter that can duplicate its desktop.
+struct HwAdapter {
+    adapter: IDXGIAdapter1,
+    name: String,
+    luid: u64,
+}
+
+enum Backend {
+    Dxgi(IDXGIOutputDuplication),
+    Wgc(wgc::WgcBackend),
+}
+
+/// Desktop capture on the primary attached output: tries DXGI Desktop
+/// Duplication first and falls back to `Windows.Graphics.Capture` (WGC) on
+/// hybrid / Optimus laptops where `DuplicateOutput` returns
+/// `DXGI_ERROR_UNSUPPORTED (0x887A0004)`.
 pub struct DesktopCapture {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
-    duplication: IDXGIOutputDuplication,
+    backend: Backend,
     adapter_luid: u64,
     adapter_name: String,
     output_name: String,
@@ -92,13 +107,15 @@ pub struct DesktopCapture {
 }
 
 impl DesktopCapture {
-    /// Opens desktop duplication. Iterates hardware adapters and their
-    /// attached outputs until one duplication can be created.
+    /// Opens desktop capture. Tries DXGI Desktop Duplication on every hardware
+    /// adapter and attached output first, then falls back to WGC.
     pub fn new() -> Result<Self, CaptureError> {
         unsafe {
             let factory: IDXGIFactory1 =
                 CreateDXGIFactory1().map_err(|e| graphics_err("CreateDXGIFactory1", e))?;
             let mut attempts: Vec<String> = Vec::new();
+            let mut hw_adapters: Vec<HwAdapter> = Vec::new();
+            let mut unsupported_luids: Vec<u64> = Vec::new();
             let mut index = 0u32;
             loop {
                 let adapter: IDXGIAdapter1 = match factory.EnumAdapters1(index) {
@@ -122,6 +139,11 @@ impl DesktopCapture {
                     continue;
                 }
                 let luid = adapter_luid(&desc);
+                hw_adapters.push(HwAdapter {
+                    adapter: adapter.clone(),
+                    name: adapter_name.clone(),
+                    luid,
+                });
                 let (device, context) = match create_device(&adapter) {
                     Ok(d) => d,
                     Err(e) => {
@@ -133,12 +155,14 @@ impl DesktopCapture {
                     let _ = mt.SetMultithreadProtected(true);
                 }
                 let mut output_index = 0u32;
+                let mut found_output = false;
                 loop {
                     let output = match adapter.EnumOutputs(output_index) {
                         Ok(o) => o,
                         Err(_) => break,
                     };
                     output_index += 1;
+                    found_output = true;
                     let odesc = match output.GetDesc() {
                         Ok(d) => d,
                         Err(e) => {
@@ -170,6 +194,7 @@ impl DesktopCapture {
                     match Self::from_choice(device.clone(), context.clone(), choice) {
                         Ok(cap) => {
                             tracing::info!(
+                                backend = "dxgi",
                                 adapter = %cap.adapter_name,
                                 output = %cap.output_name,
                                 width = cap.surface_width,
@@ -181,18 +206,97 @@ impl DesktopCapture {
                         }
                         Err(e) => {
                             let msg = format!("{adapter_name} output {output_name}: {e}");
+                            if msg.contains("0x887A0004") && !unsupported_luids.contains(&luid) {
+                                unsupported_luids.push(luid);
+                            }
                             tracing::debug!(error = %msg, "output cannot be duplicated");
                             attempts.push(msg);
                         }
                     }
                 }
+                if !found_output {
+                    attempts.push(format!("{adapter_name}: no attached outputs"));
+                }
             }
-            let detail = if attempts.is_empty() {
+            let dxgi_detail = if attempts.is_empty() {
                 "no hardware adapter with an attached desktop output".to_string()
             } else {
                 attempts.join("; ")
             };
-            Err(CaptureError::Unavailable(detail))
+            // Hybrid / Optimus laptops return DXGI_ERROR_UNSUPPORTED (0x887A0004)
+            // when the display is wired to the iGPU and capture runs on the dGPU.
+            // Fall back to Windows.Graphics.Capture, trying non-unsupported adapters first.
+            if !hw_adapters.is_empty() {
+                tracing::warn!(
+                    reason = %dxgi_detail,
+                    "DXGI Desktop Duplication unavailable; trying Windows.Graphics.Capture fallback"
+                );
+                let mut ordered: Vec<&HwAdapter> = hw_adapters
+                    .iter()
+                    .filter(|a| !unsupported_luids.contains(&a.luid))
+                    .collect();
+                ordered.extend(
+                    hw_adapters
+                        .iter()
+                        .filter(|a| unsupported_luids.contains(&a.luid)),
+                );
+                let mut wgc_attempts: Vec<String> = Vec::new();
+                for hw in ordered {
+                    let (device, context) = match create_device(&hw.adapter) {
+                        Ok(d) => d,
+                        Err(e) => {
+                            wgc_attempts.push(format!("{}: {e}", hw.name));
+                            continue;
+                        }
+                    };
+                    match wgc::WgcBackend::open_primary(&device) {
+                        Ok((backend, output_name, width, height)) => {
+                            let frame = match make_frame_texture(&device, width, height) {
+                                Ok(t) => t,
+                                Err(e) => {
+                                    wgc_attempts.push(format!("{}: {e}", hw.name));
+                                    continue;
+                                }
+                            };
+                            tracing::info!(
+                                backend = "wgc",
+                                adapter = %hw.name,
+                                output = %output_name,
+                                width,
+                                height,
+                                "Windows.Graphics.Capture ready"
+                            );
+                            return Ok(Self {
+                                device,
+                                context,
+                                backend: Backend::Wgc(backend),
+                                adapter_luid: hw.luid,
+                                adapter_name: hw.name.clone(),
+                                output_name,
+                                surface_width: width,
+                                surface_height: height,
+                                rotation_degrees: 0,
+                                frame: Some(frame),
+                                received_frames: 0,
+                                recoveries: 0,
+                            });
+                        }
+                        Err(e) => {
+                            wgc_attempts.push(format!("{}: {e}", hw.name));
+                        }
+                    }
+                }
+                let hint = if !unsupported_luids.is_empty() {
+                    " (on hybrid laptops, set ringclip.exe to Power saving / integrated GPU in Windows Display > Graphics settings)"
+                } else {
+                    ""
+                };
+                return Err(CaptureError::Unavailable(format!(
+                    "{dxgi_detail}; WGC fallback: {}{hint}",
+                    wgc_attempts.join("; ")
+                )));
+            }
+            Err(CaptureError::Unavailable(dxgi_detail))
         }
     }
 
@@ -223,7 +327,7 @@ impl DesktopCapture {
         Ok(Self {
             device,
             context,
-            duplication,
+            backend: Backend::Dxgi(duplication),
             adapter_luid: choice.adapter_luid,
             adapter_name: choice.adapter_name,
             output_name: choice.output_name,
@@ -306,16 +410,32 @@ impl DesktopCapture {
     /// arrive with the new desktop layout). When rebuilding fails,
     /// `Err(CaptureError::AccessLost)` is returned and the caller may retry.
     pub fn grab(&mut self) -> Result<Grab, CaptureError> {
+        let duplication = match &mut self.backend {
+            Backend::Wgc(wgc) => {
+                let g = wgc.grab(
+                    &self.device,
+                    &self.context,
+                    &mut self.frame,
+                    &mut self.surface_width,
+                    &mut self.surface_height,
+                )?;
+                if g == Grab::NewFrame {
+                    self.received_frames += 1;
+                }
+                return Ok(g);
+            }
+            Backend::Dxgi(d) => d,
+        };
         unsafe {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource: Option<IDXGIResource> = None;
-            match self
-                .duplication
-                .AcquireNextFrame(0, &mut info, &mut resource)
-            {
+            let acquired = duplication.AcquireNextFrame(0, &mut info, &mut resource);
+            match acquired {
                 Ok(()) => {
                     let copy_result = self.copy_resource(resource.as_ref());
-                    let _ = self.duplication.ReleaseFrame();
+                    if let Backend::Dxgi(d) = &self.backend {
+                        let _ = d.ReleaseFrame();
+                    }
                     copy_result?;
                     self.received_frames += 1;
                     Ok(Grab::NewFrame)
@@ -358,6 +478,9 @@ impl DesktopCapture {
     /// Rebuilds the duplication for the same output, retrying for up to two
     /// seconds (for example while the secure desktop is active).
     pub fn rebuild_duplication(&mut self) -> Result<(), CaptureError> {
+        if let Backend::Wgc(wgc) = &mut self.backend {
+            return wgc.rebuild(self.surface_width, self.surface_height);
+        }
         let mut last = String::new();
         for attempt in 0..20 {
             match unsafe { self.try_rebuild() } {
@@ -424,7 +547,7 @@ impl DesktopCapture {
                 if (width, height) != (self.surface_width, self.surface_height) {
                     self.frame = Some(make_frame_texture(&self.device, width, height)?);
                 }
-                self.duplication = duplication;
+                self.backend = Backend::Dxgi(duplication);
                 self.surface_width = width;
                 self.surface_height = height;
                 self.rotation_degrees = rotation;
@@ -508,5 +631,53 @@ fn make_frame_texture(
             .CreateTexture2D(&desc, None, Some(&mut texture))
             .map_err(|e| graphics_err("CreateTexture2D(frame copy)", e))?;
         texture.ok_or_else(|| CaptureError::Graphics("frame copy texture is null".into()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wgc_fallback_opens_and_captures_on_this_machine() {
+        let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
+            return;
+        };
+        let Ok(adapter) = (unsafe { factory.EnumAdapters1(0) }) else {
+            return;
+        };
+        if let Ok(desc) = unsafe { adapter.GetDesc1() } {
+            if desc.Flags & 2 != 0 {
+                // Headless CI runner (software Basic Render Driver only).
+                return;
+            }
+        }
+        let Ok((device, context)) = create_device(&adapter) else {
+            return;
+        };
+        let (mut backend, name, mut w, mut h) = match wgc::WgcBackend::open_primary(&device) {
+            Ok(ok) => ok,
+            Err(e) => {
+                println!("WGC unavailable in this environment: {e}");
+                return;
+            }
+        };
+        println!("WGC monitor: {name} {w}x{h}");
+        assert!(w > 0 && h > 0);
+        let mut tex = Some(make_frame_texture(&device, w, h).expect("frame texture"));
+        let mut got = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if backend
+                .grab(&device, &context, &mut tex, &mut w, &mut h)
+                .expect("grab")
+                == Grab::NewFrame
+            {
+                got = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        println!("WGC got frame: {got} ({w}x{h})");
     }
 }

@@ -126,6 +126,7 @@ ringclip --help [file]                write this help
 - **"No hardware video encoder":** your GPU has no supported encoder for the selected codec. Try H.264 instead of HEVC. ringclip never falls back to CPU encoding.
 - **No clip saved when you press the hotkey:** the replay buffer is not running. Start a game, add the app to the game allowlist, or turn on desktop capture.
 - **Hotkey stops working inside an elevated game (e.g. League of Legends):** Windows blocks global hotkeys from standard apps when an administrator/elevated game has focus. Right-click the tray icon and choose **Restart as administrator** (ringclip also warns via toast when it detects an elevated game).
+- **Hybrid laptops (`0x887A0004` / `DuplicateOutput` unsupported):** ringclip automatically falls back to `Windows.Graphics.Capture` (preferring an integrated GPU when available). If it still fails, set `ringclip.exe` to **Power saving** (integrated GPU) in Windows **Settings > System > Display > Graphics**.
 - **Hybrid laptops:** if the display GPU has no encoder, ringclip copies frames to the other GPU (for example Intel Quick Sync) and encodes there.
 - **Need help?** Run `ringclip --diagnose ringclip-diagnose.txt` and attach `ringclip-diagnose.txt` and `ringclip.log` to an issue.
 
