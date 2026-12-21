@@ -21,7 +21,7 @@ Press one hotkey to save the last 30 seconds to 5 minutes of gameplay as an `.mp
 - **Hardware video encoding:** H.264 or HEVC on your GPU (NVIDIA NVENC, Intel Quick Sync or AMD AMF). ringclip never falls back to CPU encoding.
 - **Automatic game detection:** starts and stops the buffer when a game is in the foreground. Includes a game allowlist and a blocklist.
 - **Desktop capture:** optional mode that keeps the buffer running at all times, with or without a game.
-- **Audio:** system sound or game-only sound, plus an optional microphone on a separate track.
+- **Audio:** system sound or game-only sound, plus an optional microphone mixed into one playable track (or on a separate labeled track).
 - **Lightweight:** one small `.exe` file, no installer, plain Win32 tray app, low CPU and GPU use.
 - **Auto-update:** checks GitHub Releases on startup and installs a newer version.
 
@@ -76,7 +76,8 @@ Settings are saved in `%APPDATA%\ringclip\config.json`. Logs are in `%LOCALAPPDA
 | `loopback_audio` | `true` | Record system audio. |
 | `audio_mode` | `all` | `all`, `game_only` or `exclude`. |
 | `audio_exclude` | `[]` | Apps left out of system audio in `exclude` mode. |
-| `microphone` | `false` | Record the microphone on a separate track. |
+| `microphone` | `false` | Record the microphone. |
+| `mic_mode` | `mix` | `mix` (combine with system audio) or `separate` (own labeled track). |
 | `allowlist` / `blocklist` | `[]` | Apps that start or never start the buffer. |
 | `memory_cap_mb` | `384` | Memory cap for the replay buffer in MiB. Grows with the buffer length. |
 | `capture_desktop` | `false` | Keep the buffer running at all times. |

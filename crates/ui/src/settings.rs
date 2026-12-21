@@ -11,7 +11,7 @@ use crate::{
 };
 use ringclip_audio::list_microphones;
 use ringclip_core::autostart;
-use ringclip_core::config::{AudioMode, BUFFER_CHOICES, default_output_dir};
+use ringclip_core::config::{AudioMode, BUFFER_CHOICES, MicMode, default_output_dir};
 use ringclip_core::hotkey::{Hotkey, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN};
 use ringclip_core::{Config, hotkey::parse_hotkey};
 use std::sync::Mutex;
@@ -56,19 +56,22 @@ const IDC_ALLOW_REM: i32 = 115;
 const IDC_BLOCK_ADD: i32 = 116;
 const IDC_BLOCK_REM: i32 = 117;
 const IDC_DESKTOP: i32 = 118;
+const IDC_MICMODE: i32 = 119;
 const IDC_PICKER_LIST: i32 = 201;
 const IDC_SAVE: i32 = 1; // IDOK
 const IDC_CANCEL: i32 = 2; // IDCANCEL
 const BN_CLICKED_CODE: u16 = 0;
 const CBN_SELCHANGE_CODE: u16 = 1;
 const WIN_W: i32 = 636;
-const WIN_H: i32 = 718;
+const WIN_H: i32 = 749;
 const PICKER_CLASS: &str = "RingClipAppPicker";
 const PICKER_W: i32 = 356;
 const PICKER_H: i32 = 470;
 const LBN_DBLCLK_CODE: u16 = 2;
 /// Order of the entries in the "System audio" combo box.
 const AUDIO_MODES: [AudioMode; 3] = [AudioMode::All, AudioMode::GameOnly, AudioMode::Exclude];
+/// Order of the entries in the "Microphone mode" combo box.
+const MIC_MODES: [MicMode; 2] = [MicMode::Mix, MicMode::Separate];
 
 /// Device ids shown in the microphone combo box; index 0 is the default microphone.
 static MIC_IDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -240,8 +243,8 @@ unsafe fn build_controls(hwnd: HWND, cfg: &Config) {
             // Section frames first so the controls sit on top of them.
             ControlSpec { class: w!("BUTTON"), text: "Clip controls".into(), style: group_style, ex_style: 0, x: 16, y: 14, w: 588, h: 88, id: 0 },
             ControlSpec { class: w!("BUTTON"), text: "Clips".into(), style: group_style, ex_style: 0, x: 16, y: 110, w: 588, h: 98, id: 0 },
-            ControlSpec { class: w!("BUTTON"), text: "Audio".into(), style: group_style, ex_style: 0, x: 16, y: 216, w: 588, h: 190, id: 0 },
-            ControlSpec { class: w!("BUTTON"), text: "Games".into(), style: group_style, ex_style: 0, x: 16, y: 414, w: 588, h: 172, id: 0 },
+            ControlSpec { class: w!("BUTTON"), text: "Audio".into(), style: group_style, ex_style: 0, x: 16, y: 216, w: 588, h: 221, id: 0 },
+            ControlSpec { class: w!("BUTTON"), text: "Games".into(), style: group_style, ex_style: 0, x: 16, y: 445, w: 588, h: 172, id: 0 },
             // Clip controls.
             ControlSpec { class: w!("STATIC"), text: "Save clip hotkey:".into(), style: label, ex_style: 0, x: 32, y: 46, w: 132, h: 18, id: 0 },
             ControlSpec { class: w!("EDIT"), text: cfg.hotkey.clone(), style: hotkey_edit, ex_style: WS_EX_CLIENTEDGE.0, x: 170, y: 41, w: 150, h: 24, id: IDC_HOTKEY },
@@ -254,28 +257,30 @@ unsafe fn build_controls(hwnd: HWND, cfg: &Config) {
             ControlSpec { class: w!("EDIT"), text: String::new(), style: edit, ex_style: WS_EX_CLIENTEDGE.0, x: 170, y: 167, w: 330, h: 24, id: IDC_OUTPUT },
             ControlSpec { class: w!("BUTTON"), text: "Browse...".into(), style: btn, ex_style: 0, x: 508, y: 167, w: 80, h: 24, id: IDC_BROWSE },
             // Audio.
-            ControlSpec { class: w!("BUTTON"), text: "Capture microphone on a separate audio track".into(), style: check_style, ex_style: 0, x: 32, y: 234, w: 420, h: 20, id: IDC_MIC },
+            ControlSpec { class: w!("BUTTON"), text: "Capture microphone".into(), style: check_style, ex_style: 0, x: 32, y: 234, w: 420, h: 20, id: IDC_MIC },
             ControlSpec { class: w!("STATIC"), text: "Microphone device:".into(), style: label, ex_style: 0, x: 32, y: 265, w: 132, h: 18, id: 0 },
             ControlSpec { class: w!("COMBOBOX"), text: String::new(), style: combo_style, ex_style: 0, x: 170, y: 260, w: 410, h: 220, id: IDC_MICDEV },
-            ControlSpec { class: w!("STATIC"), text: "System audio to record:".into(), style: label, ex_style: 0, x: 32, y: 296, w: 138, h: 18, id: 0 },
-            ControlSpec { class: w!("COMBOBOX"), text: String::new(), style: combo_style, ex_style: 0, x: 170, y: 291, w: 250, h: 200, id: IDC_AUDIOMODE },
-            ControlSpec { class: w!("STATIC"), text: "Apps to leave out (first running match used):".into(), style: label, ex_style: 0, x: 32, y: 322, w: 556, h: 18, id: 0 },
-            ControlSpec { class: w!("LISTBOX"), text: cfg.audio_exclude.join("\r\n"), style: list_box, ex_style: WS_EX_CLIENTEDGE.0, x: 32, y: 342, w: 470, h: 54, id: IDC_EXCLUDE },
-            ControlSpec { class: w!("BUTTON"), text: "Add app...".into(), style: btn, ex_style: 0, x: 506, y: 342, w: 82, h: 26, id: IDC_EXCLUDE_ADD },
-            ControlSpec { class: w!("BUTTON"), text: "Remove".into(), style: btn, ex_style: 0, x: 506, y: 370, w: 82, h: 26, id: IDC_EXCLUDE_REM },
+            ControlSpec { class: w!("STATIC"), text: "Microphone mode:".into(), style: label, ex_style: 0, x: 32, y: 296, w: 132, h: 18, id: 0 },
+            ControlSpec { class: w!("COMBOBOX"), text: String::new(), style: combo_style, ex_style: 0, x: 170, y: 291, w: 280, h: 120, id: IDC_MICMODE },
+            ControlSpec { class: w!("STATIC"), text: "System audio to record:".into(), style: label, ex_style: 0, x: 32, y: 327, w: 138, h: 18, id: 0 },
+            ControlSpec { class: w!("COMBOBOX"), text: String::new(), style: combo_style, ex_style: 0, x: 170, y: 322, w: 250, h: 200, id: IDC_AUDIOMODE },
+            ControlSpec { class: w!("STATIC"), text: "Apps to leave out (first running match used):".into(), style: label, ex_style: 0, x: 32, y: 353, w: 556, h: 18, id: 0 },
+            ControlSpec { class: w!("LISTBOX"), text: cfg.audio_exclude.join("\r\n"), style: list_box, ex_style: WS_EX_CLIENTEDGE.0, x: 32, y: 373, w: 470, h: 54, id: IDC_EXCLUDE },
+            ControlSpec { class: w!("BUTTON"), text: "Add app...".into(), style: btn, ex_style: 0, x: 506, y: 373, w: 82, h: 26, id: IDC_EXCLUDE_ADD },
+            ControlSpec { class: w!("BUTTON"), text: "Remove".into(), style: btn, ex_style: 0, x: 506, y: 401, w: 82, h: 26, id: IDC_EXCLUDE_REM },
             // Games.
-            ControlSpec { class: w!("STATIC"), text: "Game allowlist (empty = any fullscreen game)".into(), style: label, ex_style: 0, x: 32, y: 432, w: 556, h: 18, id: 0 },
-            ControlSpec { class: w!("LISTBOX"), text: cfg.allowlist.join("\r\n"), style: list_box, ex_style: WS_EX_CLIENTEDGE.0, x: 32, y: 452, w: 470, h: 46, id: IDC_ALLOW },
-            ControlSpec { class: w!("BUTTON"), text: "Add app...".into(), style: btn, ex_style: 0, x: 506, y: 452, w: 82, h: 22, id: IDC_ALLOW_ADD },
-            ControlSpec { class: w!("BUTTON"), text: "Remove".into(), style: btn, ex_style: 0, x: 506, y: 476, w: 82, h: 22, id: IDC_ALLOW_REM },
-            ControlSpec { class: w!("STATIC"), text: "Game blocklist: never captured".into(), style: label, ex_style: 0, x: 32, y: 506, w: 556, h: 18, id: 0 },
-            ControlSpec { class: w!("LISTBOX"), text: cfg.blocklist.join("\r\n"), style: list_box, ex_style: WS_EX_CLIENTEDGE.0, x: 32, y: 526, w: 470, h: 46, id: IDC_BLOCK },
-            ControlSpec { class: w!("BUTTON"), text: "Add app...".into(), style: btn, ex_style: 0, x: 506, y: 526, w: 82, h: 22, id: IDC_BLOCK_ADD },
-            ControlSpec { class: w!("BUTTON"), text: "Remove".into(), style: btn, ex_style: 0, x: 506, y: 550, w: 82, h: 22, id: IDC_BLOCK_REM },
+            ControlSpec { class: w!("STATIC"), text: "Game allowlist (empty = any fullscreen game)".into(), style: label, ex_style: 0, x: 32, y: 463, w: 556, h: 18, id: 0 },
+            ControlSpec { class: w!("LISTBOX"), text: cfg.allowlist.join("\r\n"), style: list_box, ex_style: WS_EX_CLIENTEDGE.0, x: 32, y: 483, w: 470, h: 46, id: IDC_ALLOW },
+            ControlSpec { class: w!("BUTTON"), text: "Add app...".into(), style: btn, ex_style: 0, x: 506, y: 483, w: 82, h: 22, id: IDC_ALLOW_ADD },
+            ControlSpec { class: w!("BUTTON"), text: "Remove".into(), style: btn, ex_style: 0, x: 506, y: 507, w: 82, h: 22, id: IDC_ALLOW_REM },
+            ControlSpec { class: w!("STATIC"), text: "Game blocklist: never captured".into(), style: label, ex_style: 0, x: 32, y: 537, w: 556, h: 18, id: 0 },
+            ControlSpec { class: w!("LISTBOX"), text: cfg.blocklist.join("\r\n"), style: list_box, ex_style: WS_EX_CLIENTEDGE.0, x: 32, y: 557, w: 470, h: 46, id: IDC_BLOCK },
+            ControlSpec { class: w!("BUTTON"), text: "Add app...".into(), style: btn, ex_style: 0, x: 506, y: 557, w: 82, h: 22, id: IDC_BLOCK_ADD },
+            ControlSpec { class: w!("BUTTON"), text: "Remove".into(), style: btn, ex_style: 0, x: 506, y: 581, w: 82, h: 22, id: IDC_BLOCK_REM },
             // Bottom row.
-            ControlSpec { class: w!("BUTTON"), text: "Start ringclip when Windows starts".into(), style: check_style, ex_style: 0, x: 16, y: 598, w: 420, h: 20, id: IDC_AUTOSTART },
-            ControlSpec { class: w!("BUTTON"), text: "Save".into(), style: defbtn, ex_style: 0, x: 418, y: 630, w: 92, h: 28, id: IDC_SAVE },
-            ControlSpec { class: w!("BUTTON"), text: "Cancel".into(), style: btn, ex_style: 0, x: 520, y: 630, w: 92, h: 28, id: IDC_CANCEL },
+            ControlSpec { class: w!("BUTTON"), text: "Start ringclip when Windows starts".into(), style: check_style, ex_style: 0, x: 16, y: 629, w: 420, h: 20, id: IDC_AUTOSTART },
+            ControlSpec { class: w!("BUTTON"), text: "Save".into(), style: defbtn, ex_style: 0, x: 418, y: 661, w: 92, h: 28, id: IDC_SAVE },
+            ControlSpec { class: w!("BUTTON"), text: "Cancel".into(), style: btn, ex_style: 0, x: 520, y: 661, w: 92, h: 28, id: IDC_CANCEL },
         ];
         for spec in &specs {
             create_control(hwnd, hinstance.into(), spec);
@@ -323,6 +328,23 @@ unsafe fn build_controls(hwnd: HWND, cfg: &Config) {
                 *ids = devices.into_iter().map(|(id, _)| id).collect();
             }
             SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(selected as usize)), Some(LPARAM(0)));
+        }
+        // Microphone mode combo box.
+        if let Ok(combo) = GetDlgItem(Some(hwnd), IDC_MICMODE) {
+            for mode in MIC_MODES {
+                let item = wide(mode.label());
+                SendMessageW(
+                    combo,
+                    CB_ADDSTRING,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(item.as_ptr() as isize)),
+                );
+            }
+            let idx = MIC_MODES
+                .iter()
+                .position(|&m| m == cfg.mic_mode)
+                .unwrap_or(0) as isize;
+            SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(idx as usize)), Some(LPARAM(0)));
         }
         // System audio mode combo box.
         if let Ok(combo) = GetDlgItem(Some(hwnd), IDC_AUDIOMODE) {
@@ -381,6 +403,7 @@ unsafe fn build_controls(hwnd: HWND, cfg: &Config) {
             let check = if cfg.microphone { 1isize } else { 0 };
             SendMessageW(mic, BM_SETCHECK, Some(WPARAM(check as usize)), Some(LPARAM(0)));
         }
+        update_audio_controls(hwnd);
         if let Ok(desktop) = GetDlgItem(Some(hwnd), IDC_DESKTOP) {
             let check = if cfg.capture_desktop { 1isize } else { 0 };
             SendMessageW(desktop, BM_SETCHECK, Some(WPARAM(check as usize)), Some(LPARAM(0)));
@@ -397,9 +420,19 @@ fn buffer_label(secs: u32) -> String {
     }
 }
 
-/// Enables the excluded-apps box only when "All except listed apps" is chosen.
+/// Enables microphone options when mic capture is checked, and the
+/// excluded-apps box only when "All except listed apps" is chosen.
 unsafe fn update_audio_controls(hwnd: HWND) {
     unsafe {
+        let mic_enabled = GetDlgItem(Some(hwnd), IDC_MIC)
+            .ok()
+            .map(|c| SendMessageW(c, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 != 0)
+            .unwrap_or(false);
+        for id in [IDC_MICDEV, IDC_MICMODE] {
+            if let Ok(ctl) = GetDlgItem(Some(hwnd), id) {
+                let _ = EnableWindow(ctl, mic_enabled);
+            }
+        }
         let selected = GetDlgItem(Some(hwnd), IDC_AUDIOMODE)
             .ok()
             .map(|c| {
@@ -829,13 +862,11 @@ unsafe extern "system" fn hotkey_edit_proc(
                 return LRESULT(0);
             }
             WM_CHAR | WM_SYSCHAR | WM_PASTE | WM_CUT | WM_CLEAR | WM_UNDO => return LRESULT(0),
-            WM_NCDESTROY => {
-                if old != 0 {
-                    let old_proc: WNDPROC = std::mem::transmute(old);
-                    let res = CallWindowProcW(old_proc, hwnd, msg, wparam, lparam);
-                    HOTKEY_OLD_PROC.store(0, Ordering::Relaxed);
-                    return res;
-                }
+            WM_NCDESTROY if old != 0 => {
+                let old_proc: WNDPROC = std::mem::transmute(old);
+                let res = CallWindowProcW(old_proc, hwnd, msg, wparam, lparam);
+                HOTKEY_OLD_PROC.store(0, Ordering::Relaxed);
+                return res;
             }
             _ => {}
         }
@@ -934,6 +965,12 @@ unsafe fn save_settings(hwnd: HWND) -> bool {
         if let Ok(mic) = GetDlgItem(Some(hwnd), IDC_MIC) {
             cfg.microphone = SendMessageW(mic, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 != 0;
         }
+        if let Ok(combo) = GetDlgItem(Some(hwnd), IDC_MICMODE) {
+            let idx = SendMessageW(combo, CB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0;
+            if idx >= 0 && (idx as usize) < MIC_MODES.len() {
+                cfg.mic_mode = MIC_MODES[idx as usize];
+            }
+        }
         if let Ok(combo) = GetDlgItem(Some(hwnd), IDC_MICDEV) {
             let idx = SendMessageW(combo, CB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0;
             cfg.microphone_device = if idx > 0 {
@@ -1012,6 +1049,7 @@ unsafe extern "system" fn settings_proc(
                         IDC_CANCEL => {
                             let _ = DestroyWindow(hwnd);
                         }
+                        IDC_MIC => update_audio_controls(hwnd),
                         IDC_EXCLUDE_ADD => pick_apps_into(hwnd, IDC_EXCLUDE),
                         IDC_EXCLUDE_REM => remove_listbox_selection(hwnd, IDC_EXCLUDE),
                         IDC_ALLOW_ADD => pick_apps_into(hwnd, IDC_ALLOW),

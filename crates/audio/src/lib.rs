@@ -10,6 +10,10 @@
 //! (front left / front right). Every packet keeps the driver's QPC position,
 //! so the encoder and muxer can align audio with video from the same clock.
 
+pub mod mixer;
+
+pub use mixer::{MIX_CHANNELS, MIX_FORMAT, MIX_RATE, MixSource, PcmMixer, to_stereo_f32_48k};
+
 use ringclip_core::{PcmFormat, PcmKind, QpcClock};
 use std::fmt;
 use std::ffi::c_void;
@@ -648,10 +652,13 @@ impl AudioCapture {
                             );
                         }
                     }
+                    // Per Microsoft docs, `IAudioCaptureClient::GetBuffer`'s
+                    // `pu64QPCPosition` is already converted to 100 ns units,
+                    // while `QpcClock::now()` returns raw counter ticks.
                     let qpc_ticks = if qpc_pos == 0 {
                         self.clock.now()
                     } else {
-                        qpc_pos as i64
+                        self.clock.ticks_for_100ns(qpc_pos as i64)
                     };
                     out.push(PcmChunk {
                         qpc_ticks,

@@ -6,12 +6,12 @@
 //! one frame interval; the actual muxing happens on a separate thread and
 //! uses a cheap `Arc` snapshot of the ring buffer.
 
-use ringclip_audio::{AudioCapture, AudioSource, PcmChunk};
+use ringclip_audio::{AudioCapture, AudioSource, MIX_FORMAT, MixSource, PcmChunk, PcmMixer};
 use ringclip_capture::{CaptureError, DesktopCapture, Grab};
 use ringclip_core::ring::{TRACK_LOOPBACK, TRACK_MIC};
 use ringclip_core::{
-    AUDIO_TRACKS, AudioMode, ClipSnapshot, Config, EncodedSample, PcmFormat, PrecisionTimer,
-    QpcClock, RingBuffer, VideoCodec,
+    AUDIO_TRACKS, AudioMode, ClipSnapshot, Config, EncodedSample, MicMode, PcmFormat,
+    PrecisionTimer, QpcClock, RingBuffer, VideoCodec,
 };
 use ringclip_detector::{DetectorEvent, GameMatch, GameRules, normalize_exe};
 use ringclip_encoder::{
@@ -67,6 +67,8 @@ pub struct AudioTrackMeta {
     pub asc: Vec<u8>,
     /// WASAPI endpoint id.
     pub device: String,
+    /// Human-readable MP4 handler name.
+    pub name: Option<&'static str>,
 }
 
 /// Audio track metadata for all tracks (index = track id).
@@ -119,6 +121,8 @@ pub struct CaptureSession {
     audio_metas: Arc<Mutex<AudioTrackMetas>>,
     audio_stop: Arc<AtomicBool>,
     audio_threads: Vec<JoinHandle<()>>,
+    mixer_stop: Option<Arc<AtomicBool>>,
+    mixer_thread: Option<JoinHandle<()>>,
     clock: QpcClock,
     /// QPC origin of the video PTS timeline (shared with audio).
     start_qpc: i64,
@@ -222,33 +226,74 @@ impl CaptureSession {
         let audio_metas = Arc::new(Mutex::new(AudioTrackMetas::default()));
         let audio_stop = Arc::new(AtomicBool::new(false));
         let mut audio_threads = Vec::new();
-        if cfg.loopback_audio {
+        let mut mixer_stop = None;
+        let mut mixer_thread = None;
+        if cfg.loopback_audio && cfg.microphone && cfg.mic_mode == MicMode::Mix {
             let (source, description) = loopback_source(cfg, game_pid);
-            tracing::info!(audio = %description, "system audio source");
-            audio_threads.push(spawn_audio_thread(
+            tracing::info!(audio = %description, mic_mode = "mix", "audio capture mode");
+            let mixer = Arc::new(Mutex::new(PcmMixer::new()));
+            let stop_mix = Arc::new(AtomicBool::new(false));
+            audio_threads.push(spawn_mix_input_thread(
                 TRACK_LOOPBACK,
+                MixSource::Loopback,
                 source,
                 None,
                 epoch_qpc,
                 clock,
-                ring.clone(),
-                audio_metas.clone(),
+                mixer.clone(),
                 audio_stop.clone(),
                 notifier.clone(),
             ));
-        }
-        if cfg.microphone {
-            audio_threads.push(spawn_audio_thread(
+            audio_threads.push(spawn_mix_input_thread(
                 TRACK_MIC,
+                MixSource::Microphone,
                 AudioSource::Microphone,
                 Some(cfg.microphone_device.clone()),
                 epoch_qpc,
                 clock,
-                ring.clone(),
-                audio_metas.clone(),
+                mixer.clone(),
                 audio_stop.clone(),
                 notifier.clone(),
             ));
+            mixer_thread = Some(spawn_mixer_thread(
+                epoch_qpc,
+                clock,
+                mixer,
+                ring.clone(),
+                audio_metas.clone(),
+                stop_mix.clone(),
+                notifier.clone(),
+            ));
+            mixer_stop = Some(stop_mix);
+        } else {
+            if cfg.loopback_audio {
+                let (source, description) = loopback_source(cfg, game_pid);
+                tracing::info!(audio = %description, "system audio source");
+                audio_threads.push(spawn_audio_thread(
+                    TRACK_LOOPBACK,
+                    source,
+                    None,
+                    epoch_qpc,
+                    clock,
+                    ring.clone(),
+                    audio_metas.clone(),
+                    audio_stop.clone(),
+                    notifier.clone(),
+                ));
+            }
+            if cfg.microphone {
+                audio_threads.push(spawn_audio_thread(
+                    TRACK_MIC,
+                    AudioSource::Microphone,
+                    Some(cfg.microphone_device.clone()),
+                    epoch_qpc,
+                    clock,
+                    ring.clone(),
+                    audio_metas.clone(),
+                    audio_stop.clone(),
+                    notifier.clone(),
+                ));
+            }
         }
         let video = VideoMeta {
             codec: cfg.codec,
@@ -279,6 +324,8 @@ impl CaptureSession {
             audio_metas,
             audio_stop,
             audio_threads,
+            mixer_stop,
+            mixer_thread,
             clock,
             start_qpc: epoch_qpc,
             frame_index: 0,
@@ -450,6 +497,12 @@ impl Drop for CaptureSession {
         for handle in self.audio_threads.drain(..) {
             let _ = handle.join();
         }
+        if let Some(stop) = &self.mixer_stop {
+            stop.store(true, Ordering::SeqCst);
+        }
+        if let Some(handle) = self.mixer_thread.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -566,6 +619,11 @@ fn spawn_audio_thread(
     } else {
         "Microphone"
     };
+    let track_name = if track == TRACK_LOOPBACK {
+        Some("System Audio")
+    } else {
+        Some("Microphone")
+    };
     let spawned = std::thread::Builder::new()
         .name(format!("ringclip-audio-{track}"))
         .spawn(move || {
@@ -610,6 +668,7 @@ fn spawn_audio_thread(
                     format,
                     asc: encoder.asc().to_vec(),
                     device: capture.device_id().to_string(),
+                    name: track_name,
                 };
                 if let Ok(mut m) = metas.lock() {
                     m.tracks[track] = Some(meta);
@@ -663,6 +722,173 @@ fn spawn_audio_thread(
         Ok(h) => h,
         Err(e) => {
             tracing::error!("cannot spawn audio thread: {e}");
+            thread::empty()
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_mix_input_thread(
+    track: usize,
+    mix_source: MixSource,
+    source: AudioSource,
+    device_id: Option<String>,
+    epoch_qpc: i64,
+    clock: QpcClock,
+    mixer: Arc<Mutex<PcmMixer>>,
+    stop: Arc<AtomicBool>,
+    notifier: Option<Notifier>,
+) -> JoinHandle<()> {
+    let label = if track == TRACK_LOOPBACK {
+        "System audio"
+    } else {
+        "Microphone"
+    };
+    let spawned = std::thread::Builder::new()
+        .name(format!("ringclip-audio-mix-{track}"))
+        .spawn(move || {
+            let warn = |msg: String| {
+                tracing::warn!(track, "{msg}");
+                if let Some(n) = &notifier {
+                    n.notify(NoticeKind::Warning, label, &msg);
+                }
+            };
+            let filtered = matches!(
+                source,
+                AudioSource::ProcessInclude(_) | AudioSource::ProcessExclude(_)
+            );
+            let opened = match AudioCapture::open_device(source, device_id.as_deref()) {
+                Ok(c) => Ok(c),
+                Err(e) if filtered => {
+                    warn(format!(
+                        "{label}: app audio filter could not start ({e}); recording all system audio instead"
+                    ));
+                    AudioCapture::open_device(AudioSource::Loopback, None)
+                }
+                Err(e) => Err(e),
+            };
+            let mut capture = match opened {
+                Ok(c) => c,
+                Err(e) => {
+                    warn(format!("{label} capture unavailable: {e}"));
+                    return;
+                }
+            };
+            let format = capture.format();
+            if let Err(e) = capture.start() {
+                warn(format!("{label} capture could not start: {e}"));
+                return;
+            }
+            tracing::info!(
+                track,
+                mix = true,
+                sample_rate = format.sample_rate,
+                channels = format.channels,
+                kind = ?format.kind,
+                "audio capture started"
+            );
+            let mut chunks: Vec<PcmChunk> = Vec::new();
+            let mut frames_in: u64 = 0;
+            while !stop.load(Ordering::Relaxed) {
+                chunks.clear();
+                match capture.drain(&mut chunks) {
+                    Ok(()) => {
+                        if !chunks.is_empty() {
+                            if let Ok(mut m) = mixer.lock() {
+                                for chunk in chunks.drain(..) {
+                                    let pts = clock.delta_100ns(epoch_qpc, chunk.qpc_ticks).max(0);
+                                    frames_in += chunk.frames as u64;
+                                    m.push_pcm(mix_source, format, &chunk.data, chunk.frames, pts);
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        warn(format!("{label} capture failed: {e}"));
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            capture.stop();
+            tracing::info!(track, mix = true, frames_in, "audio capture stopped");
+        });
+    match spawned {
+        Ok(h) => h,
+        Err(e) => {
+            tracing::error!("cannot spawn mix input audio thread: {e}");
+            thread::empty()
+        }
+    }
+}
+
+fn spawn_mixer_thread(
+    epoch_qpc: i64,
+    clock: QpcClock,
+    mixer: Arc<Mutex<PcmMixer>>,
+    ring: Arc<Mutex<RingBuffer>>,
+    metas: Arc<Mutex<AudioTrackMetas>>,
+    stop: Arc<AtomicBool>,
+    notifier: Option<Notifier>,
+) -> JoinHandle<()> {
+    let spawned = std::thread::Builder::new()
+        .name("ringclip-audio-mix".into())
+        .spawn(move || {
+            let mut encoder = match AacEncoder::new(MIX_FORMAT) {
+                Ok(e) => e,
+                Err(e) => {
+                    let msg = format!("Mixed audio: AAC encoder unavailable: {e}");
+                    tracing::warn!("{msg}");
+                    if let Some(n) = &notifier {
+                        n.notify(NoticeKind::Warning, "Audio", &msg);
+                    }
+                    return;
+                }
+            };
+            {
+                let meta = AudioTrackMeta {
+                    format: MIX_FORMAT,
+                    asc: encoder.asc().to_vec(),
+                    device: "System audio + Microphone".into(),
+                    name: Some("Game + Mic"),
+                };
+                if let Ok(mut m) = metas.lock() {
+                    m.tracks[TRACK_LOOPBACK] = Some(meta);
+                }
+            }
+            let mut emit = |flush_all: bool| {
+                let now_100ns = clock.delta_100ns(epoch_qpc, clock.now()).max(0);
+                let blocks = match mixer.lock() {
+                    Ok(mut m) => m.emit_ready(now_100ns, flush_all),
+                    Err(p) => p.into_inner().emit_ready(now_100ns, flush_all),
+                };
+                for (pts, pcm) in blocks {
+                    let frames = (pcm.len() / MIX_FORMAT.bytes_per_frame()) as u32;
+                    match encoder.encode(&pcm, frames, pts) {
+                        Ok(samples) => {
+                            if !samples.is_empty() {
+                                if let Ok(mut r) = ring.lock() {
+                                    for s in samples {
+                                        r.push_audio(TRACK_LOOPBACK, s);
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => tracing::warn!(error = %e, "mixed AAC encode failed"),
+                    }
+                }
+            };
+            while !stop.load(Ordering::Relaxed) {
+                emit(false);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            emit(true);
+            tracing::info!(frames_out = encoder.frames_out(), "mixed audio encoder stopped");
+        });
+    match spawned {
+        Ok(h) => h,
+        Err(e) => {
+            tracing::error!("cannot spawn audio mixer thread: {e}");
             thread::empty()
         }
     }
@@ -765,6 +991,7 @@ fn mux_snapshot(
                 } else {
                     Some(meta.asc.as_slice())
                 },
+                name: meta.name,
                 samples,
             });
         }
@@ -827,12 +1054,15 @@ fn flush_clip(
                     audio = summary.audio_samples,
                     "clip saved"
                 );
+                let file_label = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
                 notifier_thread.notify(
                     NoticeKind::Info,
                     "Clip saved",
                     &format!(
-                        "{} ({:.1} s, {:.1} MB)",
-                        path.display(),
+                        "{file_label} ({:.1} s, {:.1} MB)",
                         summary.movie_duration_ms as f64 / 1000.0,
                         summary.bytes as f64 / 1_048_576.0
                     ),
@@ -872,6 +1102,8 @@ struct Engine {
     last_clip: Arc<Mutex<Option<PathBuf>>>,
     /// Most recent foreground game reported by the detector.
     current_game: Option<GameMatch>,
+    /// Cooldown so quick alt-tabs do not spam the game-started toast.
+    last_start_notice: Option<(String, Instant)>,
 }
 
 fn engine_main(
@@ -888,6 +1120,7 @@ fn engine_main(
         config,
         last_clip,
         current_game: None,
+        last_start_notice: None,
     };
     engine.run();
     tracing::info!("engine stopped");
@@ -976,8 +1209,13 @@ impl Engine {
     fn run_session(&mut self, game: Option<GameMatch>) -> SessionEnd {
         let desktop = game.is_none();
         let mut game_name = game.as_ref().map(|g| g.exe.clone());
+        let game_title = game
+            .as_ref()
+            .map(|g| g.title.trim().to_string())
+            .filter(|s| !s.is_empty());
         let game_pid = game.as_ref().map(|g| g.pid);
         let mut switch_mode = false;
+        let mut restarted = false;
         loop {
             let cfg = self.config.clone();
             let mut session = match CaptureSession::start(&cfg, Some(self.notifier.clone()), game_pid) {
@@ -1002,10 +1240,33 @@ impl Engine {
             if desktop {
                 self.notifier.set_status("ringclip - buffering desktop");
             } else {
-                self.notifier.set_status(&format!(
-                    "ringclip - buffering {}",
-                    game_name.as_deref().unwrap_or("game")
-                ));
+                let exe = game_name.as_deref().unwrap_or("game");
+                self.notifier.set_status(&format!("ringclip - buffering {exe}"));
+                if !restarted {
+                    let should_notify = match &self.last_start_notice {
+                        Some((last_exe, at)) => {
+                            last_exe != exe || at.elapsed() >= Duration::from_secs(15)
+                        }
+                        None => true,
+                    };
+                    if should_notify {
+                        let label = game_title
+                            .as_deref()
+                            .unwrap_or(exe)
+                            .chars()
+                            .take(40)
+                            .collect::<String>();
+                        self.notifier.notify(
+                            NoticeKind::Info,
+                            &format!("Recording {label}"),
+                            &format!(
+                                "Replay buffer active — press {} to save",
+                                self.config.hotkey
+                            ),
+                        );
+                        self.last_start_notice = Some((exe.to_string(), Instant::now()));
+                    }
+                }
             }
             tracing::info!(
                 desktop,
@@ -1032,19 +1293,30 @@ impl Engine {
                             &self.last_clip,
                         ),
                         Ok(EngineCommand::UpdateConfig(new_cfg)) => {
+                            let audio_changed = new_cfg.loopback_audio != self.config.loopback_audio
+                                || new_cfg.audio_mode != self.config.audio_mode
+                                || new_cfg.audio_exclude != self.config.audio_exclude
+                                || new_cfg.microphone != self.config.microphone
+                                || new_cfg.mic_mode != self.config.mic_mode
+                                || new_cfg.microphone_device != self.config.microphone_device;
                             self.config = *new_cfg;
                             self.refresh_rules();
                             session.set_buffer_duration(self.config.buffer_duration_100ns());
                             tracing::info!(
                                 buffer_secs = self.config.buffer_secs,
                                 capture_desktop = self.config.capture_desktop,
-                                "settings applied (codec, fps, bitrate and audio devices apply to the next session)"
+                                audio_changed,
+                                "settings applied (codec, fps and bitrate apply to the next session)"
                             );
                             if self.config.capture_desktop != desktop {
                                 switch_mode = true;
                                 break 'session;
                             }
                             if !self.config.auto_detect_games && !self.config.capture_desktop {
+                                break 'session;
+                            }
+                            if audio_changed {
+                                restart = Some("audio settings changed".into());
                                 break 'session;
                             }
                         }
@@ -1101,6 +1373,7 @@ impl Engine {
                 tracing::info!(%reason, "restarting capture session");
                 self.notifier
                     .set_status(&format!("ringclip - restarting capture ({reason})"));
+                restarted = true;
                 std::thread::sleep(Duration::from_millis(300));
                 continue;
             }

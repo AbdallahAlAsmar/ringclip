@@ -69,6 +69,27 @@ impl AudioMode {
     }
 }
 
+/// How microphone audio is saved into clips.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MicMode {
+    /// Mix microphone and system audio into one playable track.
+    #[default]
+    Mix,
+    /// Save microphone on its own separate audio track (for video editors).
+    Separate,
+}
+
+impl MicMode {
+    /// UI label.
+    pub fn label(self) -> &'static str {
+        match self {
+            MicMode::Mix => "Mix with system audio",
+            MicMode::Separate => "Separate audio track",
+        }
+    }
+}
+
 /// User-editable settings. All fields have defaults so older config files
 /// keep loading after upgrades (`#[serde(default)]`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -97,8 +118,10 @@ pub struct Config {
     /// Process names left out of system audio in `AudioMode::Exclude`
     /// (for example `spotify.exe`). The first running match is used.
     pub audio_exclude: Vec<String>,
-    /// Capture the default microphone on a separate audio track.
+    /// Capture the microphone when recording.
     pub microphone: bool,
+    /// How microphone audio is saved (`mix` or `separate`).
+    pub mic_mode: MicMode,
     /// Microphone endpoint id (WASAPI device id). Empty means the default microphone.
     pub microphone_device: String,
     /// Hard memory cap for the replay buffer in MiB (64..=400).
@@ -128,6 +151,7 @@ impl Default for Config {
             audio_mode: AudioMode::All,
             audio_exclude: Vec::new(),
             microphone: false,
+            mic_mode: MicMode::Mix,
             microphone_device: String::new(),
             memory_cap_mb: 384,
             auto_detect_games: true,
@@ -316,10 +340,10 @@ mod tests {
     }
 
     trait AppendOk {
-        fn append_ok(&self) -> ();
+        fn append_ok(&self);
     }
     impl AppendOk for Config {
-        fn append_ok(&self) -> () {
+        fn append_ok(&self) {
             assert!(self.loopback_audio);
             assert!(!self.microphone);
             assert_eq!(self.codec, VideoCodec::H264);
@@ -390,11 +414,13 @@ mod tests {
     fn config_round_trips_through_json_and_disk() {
         let dir = std::env::temp_dir().join(format!("ringclip-config-test-{}", std::process::id()));
         let path = dir.join("config.json");
-        let mut cfg = Config::default();
-        cfg.buffer_secs = 120;
-        cfg.output_dir = dir.to_string_lossy().into_owned();
-        cfg.allowlist = vec!["game.exe".into()];
-        cfg.microphone = true;
+        let cfg = Config {
+            buffer_secs: 120,
+            output_dir: dir.to_string_lossy().into_owned(),
+            allowlist: vec!["game.exe".into()],
+            microphone: true,
+            ..Config::default()
+        };
         cfg.save(&path).expect("save");
         let loaded = Config::load(&path);
         assert_eq!(loaded, cfg);
@@ -421,6 +447,17 @@ mod tests {
         };
         cfg.normalize();
         assert_eq!(cfg.audio_exclude, vec!["spotify.exe".to_string()]);
+    }
+
+    #[test]
+    fn mic_mode_round_trips_and_old_configs_default_to_mix() {
+        let cfg: Config = serde_json::from_str(r#"{"buffer_secs": 60, "microphone": true}"#).unwrap();
+        assert_eq!(cfg.mic_mode, MicMode::Mix);
+        for mode in [MicMode::Mix, MicMode::Separate] {
+            let json = serde_json::to_string(&Config { mic_mode: mode, ..Config::default() }).unwrap();
+            let back: Config = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.mic_mode, mode);
+        }
     }
 
     #[test]

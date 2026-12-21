@@ -7,7 +7,7 @@
 - **Replay Buffer:** Compressed H.264/HEVC ring buffer in RAM supporting 30s, 60s, 90s, 120s, 3 minutes, and 5 minutes.
 - **Desktop Capture:** Optional capture of the whole desktop at all times, with or without a game in the foreground.
 - **Trigger:** Global hotkey (`Alt+X` default) flushes buffer to `.mp4` on disk.
-- **Audio:** WASAPI loopback (game/system) + optional mic on a separate track.
+- **Audio:** WASAPI loopback (game/system) + optional mic mixed into a single track by default (or on a separate labeled track).
 - **Game Detection:** `SetWinEventHook` foreground monitor + fullscreen/DirectX heuristics + allowlist/blocklist.
 - **UI:** System tray icon + minimal settings window (hotkey, duration, output folder, game list).
 - **Performance Budgets (1080p60, 120s):** <1.5% CPU, <2% GPU Video Encode (0% 3D/Compute), <500 MB RAM.

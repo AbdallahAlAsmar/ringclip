@@ -11,7 +11,7 @@ pub mod pcm;
 pub mod ring;
 
 pub use clock::{PrecisionTimer, QpcClock, UNITS_PER_SEC};
-pub use config::{AudioMode, Config, VideoCodec};
+pub use config::{AudioMode, Config, MicMode, VideoCodec};
 pub use hotkey::{Hotkey, parse_hotkey};
 pub use pcm::{PcmFormat, PcmKind};
 pub use ring::{AUDIO_TRACKS, ClipSnapshot, EncodedSample, RingBuffer, SampleRef};

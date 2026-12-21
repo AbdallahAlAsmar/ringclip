@@ -93,6 +93,9 @@ pub struct AudioTrack<'a> {
     /// AudioSpecificConfig from the encoder. When `None`, an AAC-LC config is
     /// synthesized from `sample_rate` and `channels`.
     pub asc: Option<&'a [u8]>,
+    /// Optional human-readable handler name (for example `"System Audio"` or
+    /// `"Microphone"`).
+    pub name: Option<&'a str>,
     /// One AAC access unit per sample.
     pub samples: &'a [SampleRef],
 }
@@ -237,6 +240,7 @@ enum PreparedKind {
         sample_rate: u32,
         asc: Vec<u8>,
         avg_bitrate: u32,
+        name: Option<String>,
     },
 }
 
@@ -401,7 +405,8 @@ impl Plan {
         }
         push_stts(&mut stts, frame_ticks_u32.max(1));
         let video_duration_ticks = ticks.last().copied().unwrap_or(0) + frame_ticks.max(1);
-        let movie_duration = ((video_duration_ticks * MOVIE_TIMESCALE as u64 + video_ts - 1) / video_ts)
+        let movie_duration = (video_duration_ticks * MOVIE_TIMESCALE as u64)
+            .div_ceil(video_ts)
             .min(u32::MAX as u64) as u32;
         let sync_samples = keyflags
             .iter()
@@ -528,7 +533,8 @@ impl Plan {
             let first_tick = prepared[0].tick;
             let last_tick = prepared.last().map(|p| p.tick).unwrap_or(first_tick);
             let duration = last_tick - first_tick + last_delta as u64;
-            let media_movie_dur = ((duration * MOVIE_TIMESCALE as u64 + rate - 1) / rate)
+            let media_movie_dur = (duration * MOVIE_TIMESCALE as u64)
+                .div_ceil(rate)
                 .min(u32::MAX as u64) as u32;
             let edit_delay_ms = round_div(
                 first_tick as i128 * MOVIE_TIMESCALE as i128,
@@ -542,11 +548,10 @@ impl Plan {
                 Some(a) if !a.is_empty() => a.to_vec(),
                 _ => synth_audio_specific_config(atrack.sample_rate, atrack.channels)?,
             };
-            let avg_bitrate = if duration > 0 {
-                ((total_bytes * 8 * rate) / duration).min(u32::MAX as u64) as u32
-            } else {
-                0
-            };
+            let avg_bitrate = (total_bytes * 8 * rate)
+                .checked_div(duration)
+                .unwrap_or(0)
+                .min(u32::MAX as u64) as u32;
             audio_sample_count += prepared.len();
             tracks.push(PreparedTrack {
                 kind: PreparedKind::Audio {
@@ -554,6 +559,10 @@ impl Plan {
                     sample_rate: atrack.sample_rate,
                     asc,
                     avg_bitrate,
+                    name: atrack
+                        .name
+                        .map(|s| s.trim().replace('\0', ""))
+                        .filter(|s| !s.is_empty()),
                 },
                 track_id: (tracks.len() + 1) as u32,
                 timescale: atrack.sample_rate,
@@ -670,15 +679,23 @@ impl Plan {
     }
 
     fn hdlr(&self, track: &PreparedTrack) -> Vec<u8> {
-        let (handler, name): (&[u8; 4], &[u8]) = match track.kind {
-            PreparedKind::Video { .. } => (b"vide", b"VideoHandler\0"),
-            PreparedKind::Audio { .. } => (b"soun", b"SoundHandler\0"),
+        let (handler, name_owned): (&[u8; 4], Vec<u8>) = match &track.kind {
+            PreparedKind::Video { .. } => (b"vide", b"VideoHandler\0".to_vec()),
+            PreparedKind::Audio { name, .. } => {
+                let mut label = name
+                    .as_deref()
+                    .unwrap_or("SoundHandler")
+                    .as_bytes()
+                    .to_vec();
+                label.push(0);
+                (b"soun", label)
+            }
         };
-        let mut b = Vec::with_capacity(40);
+        let mut b = Vec::with_capacity(25 + name_owned.len());
         b.extend_from_slice(&0u32.to_be_bytes()); // pre_defined
         b.extend_from_slice(handler);
         b.extend_from_slice(&[0u8; 12]); // reserved
-        b.extend_from_slice(name);
+        b.extend_from_slice(&name_owned);
         full_atom(b"hdlr", 0, 0, &b)
     }
 
@@ -720,6 +737,7 @@ impl Plan {
                 sample_rate,
                 asc,
                 avg_bitrate,
+                ..
             } => audio_sample_entry(*channels, *sample_rate, track.track_id, asc, *avg_bitrate),
         };
         let mut stsd_body = Vec::new();
@@ -944,7 +962,7 @@ fn synth_audio_specific_config(sample_rate: u32, channels: u16) -> Result<Vec<u8
     }
     let object_type: u8 = 2; // AAC-LC
     // 5 bits object type | 4 bits sampling frequency index | 4 bits channel config | 3 bits zero
-    let bits: u16 = ((object_type as u16) << 11) | ((freq_idx as u16) << 7) | ((channels as u16) << 3);
+    let bits: u16 = ((object_type as u16) << 11) | ((freq_idx as u16) << 7) | (channels << 3);
     Ok(vec![(bits >> 8) as u8, (bits & 0xFF) as u8])
 }
 
@@ -1099,6 +1117,7 @@ mod tests {
             sample_rate: 48_000,
             channels: 2,
             asc: None,
+            name: Some("Game + Mic"),
             samples: &audio_samples,
         }];
         let summary = mux_to_writer(&mut v, &video, &audio).expect("mux");
@@ -1124,6 +1143,7 @@ mod tests {
             assert!(find(moov, tag).is_some(), "missing box {:?}", String::from_utf8_lossy(tag));
         }
         assert!(find(moov, b"hvcC").is_none());
+        assert!(moov.windows(b"Game + Mic\0".len()).any(|w| w == b"Game + Mic\0"));
 
         // Two video/audio tracks (trak boxes).
         let mut count_trak = 0;
@@ -1225,8 +1245,8 @@ mod tests {
             samples: &video_samples,
         };
         let audio = [
-            AudioTrack { sample_rate: 48_000, channels: 2, asc: None, samples: &sys[..0] },
-            AudioTrack { sample_rate: 48_000, channels: 1, asc: None, samples: &mic },
+            AudioTrack { sample_rate: 48_000, channels: 2, asc: None, name: Some("System Audio"), samples: &sys[..0] },
+            AudioTrack { sample_rate: 48_000, channels: 1, asc: None, name: Some("Microphone"), samples: &mic },
         ];
         // First audio track has no samples and must be skipped; second becomes track 2.
         let summary = mux_to_writer(&mut v, &video, &audio).unwrap();
@@ -1249,6 +1269,7 @@ mod tests {
         // The mp4a ASC for mono 48 kHz = 0x11 0x88? object 2, freq 3, ch 1: 00010 0011 0001 000 = 0x11 0x88.
         let esds = find(moov, b"esds").unwrap();
         assert!(esds.windows(2).any(|w| w == [0x11, 0x88]), "mono ASC missing");
+        assert!(moov.windows(b"Microphone\0".len()).any(|w| w == b"Microphone\0"));
     }
 
     #[test]
@@ -1270,7 +1291,7 @@ mod tests {
             fps_den: 1,
             samples: &video_samples,
         };
-        let audio = [AudioTrack { sample_rate: 48_000, channels: 2, asc: None, samples: &audio_samples }];
+        let audio = [AudioTrack { sample_rate: 48_000, channels: 2, asc: None, name: None, samples: &audio_samples }];
         let mut out = Vec::new();
         let summary = mux_to_writer(&mut out, &video, &audio).unwrap();
         assert_eq!(summary.audio_samples, 14);
@@ -1355,7 +1376,7 @@ mod tests {
         ];
         let v = vec![sample(h264_au(true, 0), 0, 1_000_000, true)];
         let video = VideoTrack { codec: VideoCodec::H264, width: 320, height: 180, fps_num: 1, fps_den: 1, samples: &v };
-        let audio = [AudioTrack { sample_rate: 48_000, channels: 2, asc: Some(&[0x11, 0x90]), samples: &dup }];
+        let audio = [AudioTrack { sample_rate: 48_000, channels: 2, asc: Some(&[0x11, 0x90]), name: None, samples: &dup }];
         let mut out = Vec::new();
         let summary = mux_to_writer(&mut out, &video, &audio).unwrap();
         assert_eq!(summary.audio_samples, 2);

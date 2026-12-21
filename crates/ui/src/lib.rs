@@ -6,6 +6,7 @@
 //! message loop started by [`TrayApp::run`].
 
 mod icon;
+mod overlay;
 mod settings;
 
 use ringclip_core::{Config, hotkey::parse_hotkey};
@@ -18,9 +19,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, RegisterHotKey, UnregisterHotKey,
 };
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_ERROR, NIIF_INFO, NIIF_WARNING, NIM_ADD,
-    NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, NOTIFY_ICON_DATA_FLAGS, NIN_SELECT,
-    Shell_NotifyIconW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_ERROR, NIIF_INFO, NIIF_NOSOUND, NIIF_WARNING,
+    NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, NOTIFY_ICON_DATA_FLAGS, NIN_SELECT,
+    QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+    SHQueryUserNotificationState, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
@@ -393,6 +395,7 @@ impl TrayApp {
     }
 
     fn cleanup(&mut self) {
+        overlay::destroy();
         unsafe {
             let shared = &mut *self.shared;
             if IsWindow(Some(shared.hwnd)).as_bool() {
@@ -460,18 +463,44 @@ unsafe fn update_tooltip(hwnd: HWND, tip: &str) {
     }
 }
 
+fn is_fullscreen_or_busy() -> bool {
+    unsafe {
+        matches!(
+            SHQueryUserNotificationState(),
+            Ok(state)
+                if state == QUNS_RUNNING_D3D_FULL_SCREEN
+                    || state == QUNS_BUSY
+                    || state == QUNS_PRESENTATION_MODE
+        )
+    }
+}
+
 unsafe fn show_balloon(hwnd: HWND, kind: NoticeKind, title: &str, body: &str) {
+    // Always show the topmost click-through overlay toast and soft chime so
+    // notifications remain visible and audible even when Windows suppresses
+    // tray balloons inside fullscreen games.
+    overlay::show_toast(kind, title, body);
+    let fullscreen = is_fullscreen_or_busy();
     unsafe {
         let mut nid = zeroed_nid(hwnd);
         nid.uFlags = NOTIFY_ICON_DATA_FLAGS(NIF_INFO.0);
-        nid.dwInfoFlags = match kind {
+        let base_flag = match kind {
             NoticeKind::Info => NIIF_INFO,
             NoticeKind::Warning => NIIF_WARNING,
             NoticeKind::Error => NIIF_ERROR,
         };
+        // Silence Windows' own balloon ding because our chime already plays.
+        nid.dwInfoFlags = base_flag | NIIF_NOSOUND;
         copy_wide(&mut nid.szInfoTitle, title);
         copy_wide(&mut nid.szInfo, body);
-        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        let ok = Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool();
+        if !ok {
+            if fullscreen {
+                tracing::debug!(title, "Shell_NotifyIconW balloon suppressed/failed while fullscreen");
+            } else {
+                tracing::warn!(title, "Shell_NotifyIconW(NIM_MODIFY, NIF_INFO) failed");
+            }
+        }
     }
 }
 
