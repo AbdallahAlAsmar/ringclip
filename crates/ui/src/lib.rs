@@ -5,12 +5,15 @@
 //! CPU footprint stays minimal. Callbacks run on the UI thread inside the
 //! message loop started by [`TrayApp::run`].
 
+mod hotkey_hook;
 mod icon;
 mod overlay;
 mod settings;
 
-use ringclip_core::{Config, hotkey::parse_hotkey};
+use hotkey_hook::{HotkeyHook, WM_APP_HOOK_HOTKEY};
+use ringclip_core::{Config, hotkey::parse_hotkey, is_self_elevated};
 use std::sync::Once;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{COLOR_3DFACE, COLOR_WINDOW};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
@@ -53,6 +56,8 @@ pub enum MenuAction {
     OpenSettings,
     /// "Check for updates..." was chosen.
     CheckUpdates,
+    /// "Restart as administrator" was chosen.
+    RestartAsAdmin,
     /// "Exit" was chosen.
     Exit,
 }
@@ -99,6 +104,8 @@ const MENU_EXIT: usize = 1003;
 const MENU_FOLDER: usize = 1004;
 const MENU_PLAY: usize = 1005;
 const MENU_UPDATE: usize = 1006;
+const MENU_ADMIN: usize = 1007;
+const HOTKEY_DEDUP: Duration = Duration::from_millis(250);
 
 /// Maximum number of `WM_APP_NOTIFY` payloads that can be queued.
 struct Notice {
@@ -179,6 +186,8 @@ pub(crate) struct UiShared {
     pub(crate) config: Config,
     pub(crate) callbacks: UiCallbacks,
     pub(crate) hotkey_registered: bool,
+    pub(crate) hotkey_hook: Option<HotkeyHook>,
+    pub(crate) last_hotkey_fire: Option<Instant>,
     pub(crate) settings_hwnd: HWND,
 }
 
@@ -189,7 +198,21 @@ impl UiShared {
         }
     }
 
-    /// Registers the configured global hotkey. Returns a message on failure.
+    /// Fires the hotkey callback, deduplicating `RegisterHotKey` and
+    /// `WH_KEYBOARD_LL` triggers for the same physical press.
+    pub(crate) fn trigger_hotkey(&mut self, source: &'static str) {
+        if let Some(last) = self.last_hotkey_fire {
+            if last.elapsed() < HOTKEY_DEDUP {
+                return;
+            }
+        }
+        self.last_hotkey_fire = Some(Instant::now());
+        tracing::debug!(source, "hotkey triggered");
+        (self.callbacks.on_hotkey)();
+    }
+
+    /// Registers the configured global hotkey and arms the low-level keyboard
+    /// hook backup. Returns a message if `RegisterHotKey` fails.
     pub(crate) fn apply_hotkey(&mut self) -> Result<(), String> {
         unsafe {
             if self.hotkey_registered {
@@ -198,10 +221,16 @@ impl UiShared {
             }
             let hk = parse_hotkey(&self.config.hotkey)
                 .ok_or_else(|| format!("invalid hotkey \"{}\"", self.config.hotkey))?;
+            if let Some(hook) = &self.hotkey_hook {
+                hook.set_hotkey(Some(hk));
+            } else {
+                self.hotkey_hook = Some(HotkeyHook::start(self.hwnd, Some(hk)));
+            }
             let modifiers = HOT_KEY_MODIFIERS(hk.modifiers | ringclip_core::hotkey::MOD_NOREPEAT);
             RegisterHotKey(Some(self.hwnd), HOTKEY_ID, modifiers, hk.vk)
                 .map_err(|e| format!("hotkey {} is already in use ({e})", hk.label()))?;
             self.hotkey_registered = true;
+            tracing::info!(hotkey = %hk.label(), "global hotkey registered");
             Ok(())
         }
     }
@@ -332,6 +361,8 @@ impl TrayApp {
                 config,
                 callbacks,
                 hotkey_registered: false,
+                hotkey_hook: None,
+                last_hotkey_fire: None,
                 settings_hwnd: HWND(std::ptr::null_mut()),
             }));
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, shared as isize);
@@ -398,6 +429,9 @@ impl TrayApp {
         overlay::destroy();
         unsafe {
             let shared = &mut *self.shared;
+            if let Some(mut hook) = shared.hotkey_hook.take() {
+                hook.stop();
+            }
             if IsWindow(Some(shared.hwnd)).as_bool() {
                 if shared.hotkey_registered {
                     let _ = UnregisterHotKey(Some(shared.hwnd), HOTKEY_ID);
@@ -524,6 +558,9 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, w!("Settings..."));
         let _ = AppendMenuW(menu, MF_STRING, MENU_UPDATE, w!("Check for updates..."));
+        if !is_self_elevated() {
+            let _ = AppendMenuW(menu, MF_STRING, MENU_ADMIN, w!("Restart as administrator"));
+        }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, MENU_EXIT, w!("Exit"));
         // Bold default item: Enter or a double click saves a clip.
@@ -549,6 +586,7 @@ unsafe fn show_tray_menu(hwnd: HWND) {
             MENU_PLAY => Some(MenuAction::PlayLastClip),
             MENU_SETTINGS => Some(MenuAction::OpenSettings),
             MENU_UPDATE => Some(MenuAction::CheckUpdates),
+            MENU_ADMIN => Some(MenuAction::RestartAsAdmin),
             MENU_EXIT => Some(MenuAction::Exit),
             _ => None,
         };
@@ -581,7 +619,13 @@ unsafe extern "system" fn tray_proc(
         match msg {
             WM_HOTKEY => {
                 if let Some(shared) = shared_from(hwnd) {
-                    (shared.callbacks.on_hotkey)();
+                    shared.trigger_hotkey("RegisterHotKey");
+                }
+                LRESULT(0)
+            }
+            WM_APP_HOOK_HOTKEY => {
+                if let Some(shared) = shared_from(hwnd) {
+                    shared.trigger_hotkey("WH_KEYBOARD_LL");
                 }
                 LRESULT(0)
             }

@@ -168,7 +168,11 @@ fn run_tray() {
     };
     let config_path = default_config_path();
     let config = Config::load(&config_path);
-    tracing::info!(config = %config_path.display(), "ringclip starting");
+    tracing::info!(
+        config = %config_path.display(),
+        elevated = ringclip_core::is_self_elevated(),
+        "ringclip starting"
+    );
 
     let rules = Arc::new(RwLock::new(GameRules::from_config(&config)));
     let shared_config = Arc::new(RwLock::new(config.clone()));
@@ -241,6 +245,25 @@ fn run_tray() {
                     update::spawn_check(repo, true, n.clone(), tx.clone());
                 }
             }
+            MenuAction::RestartAsAdmin => match relaunch_as_admin() {
+                Ok(()) => {
+                    tracing::info!("restarting as administrator");
+                    let _ = tx.send(EngineCommand::Shutdown);
+                    if let Some(n) = cell.get() {
+                        n.quit();
+                    }
+                }
+                Err(msg) => {
+                    tracing::warn!(error = %msg, "cannot restart as administrator");
+                    if let Some(n) = cell.get() {
+                        n.notify(
+                            NoticeKind::Warning,
+                            "ringclip",
+                            &format!("Could not restart as administrator: {msg}"),
+                        );
+                    }
+                }
+            },
             MenuAction::Exit => {
                 let _ = tx.send(EngineCommand::Shutdown);
                 if let Some(n) = cell.get() {
@@ -341,6 +364,33 @@ fn run_tray() {
 
 /// Placeholder to keep the detector sender owned by `monitor` only.
 fn det_tx_closed() {}
+
+/// Relaunches the current executable elevated via UAC, passing `--wait-pid`
+/// so the new process waits for this instance to exit cleanly.
+fn relaunch_as_admin() -> Result<(), String> {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::core::{PCWSTR, w};
+    let exe = std::env::current_exe().map_err(|e| format!("cannot find current exe: {e}"))?;
+    let exe_w: Vec<u16> = exe.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let params = format!("--wait-pid {}", std::process::id());
+    let params_w: Vec<u16> = params.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let res = ShellExecuteW(
+            None,
+            w!("runas"),
+            PCWSTR(exe_w.as_ptr()),
+            PCWSTR(params_w.as_ptr()),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+        if res.0 as isize <= 32 {
+            Err("UAC prompt was cancelled or blocked".into())
+        } else {
+            Ok(())
+        }
+    }
+}
 
 fn show_fatal(message: &str) {
     use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};

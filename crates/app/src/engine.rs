@@ -11,7 +11,7 @@ use ringclip_capture::{CaptureError, DesktopCapture, Grab};
 use ringclip_core::ring::{TRACK_LOOPBACK, TRACK_MIC};
 use ringclip_core::{
     AUDIO_TRACKS, AudioMode, ClipSnapshot, Config, EncodedSample, MicMode, PcmFormat,
-    PrecisionTimer, QpcClock, RingBuffer, VideoCodec,
+    PrecisionTimer, QpcClock, RingBuffer, VideoCodec, is_process_higher_integrity,
 };
 use ringclip_detector::{DetectorEvent, GameMatch, GameRules, normalize_exe};
 use ringclip_encoder::{
@@ -1104,6 +1104,8 @@ struct Engine {
     current_game: Option<GameMatch>,
     /// Cooldown so quick alt-tabs do not spam the game-started toast.
     last_start_notice: Option<(String, Instant)>,
+    /// Cooldown for the elevated-game UIPI warning toast.
+    last_elevated_notice: Option<(String, Instant)>,
 }
 
 fn engine_main(
@@ -1121,6 +1123,7 @@ fn engine_main(
         last_clip,
         current_game: None,
         last_start_notice: None,
+        last_elevated_notice: None,
     };
     engine.run();
     tracing::info!("engine stopped");
@@ -1131,6 +1134,40 @@ impl Engine {
         if let Ok(mut r) = self.rules.write() {
             *r = GameRules::from_config(&self.config);
         }
+    }
+
+    /// Checks whether `game` runs at a higher Windows integrity level than
+    /// `ringclip` (UIPI blocks hotkeys while an elevated game has focus).
+    /// Returns `true` if a warning toast was sent for this game start.
+    fn check_game_elevation(&mut self, game: &GameMatch) -> bool {
+        if !is_process_higher_integrity(game.pid) {
+            return false;
+        }
+        let should_warn = match &self.last_elevated_notice {
+            Some((exe, at)) => exe != &game.exe || at.elapsed() >= Duration::from_secs(60),
+            None => true,
+        };
+        if !should_warn {
+            return false;
+        }
+        tracing::warn!(
+            exe = %game.exe,
+            pid = game.pid,
+            "game is running elevated; Windows UIPI blocks hotkeys unless ringclip runs as administrator"
+        );
+        let label = if !game.title.trim().is_empty() {
+            game.title.trim()
+        } else {
+            &game.exe
+        };
+        let label: String = label.chars().take(36).collect();
+        self.notifier.notify(
+            NoticeKind::Warning,
+            &format!("Run as admin for {label}"),
+            "Hotkeys blocked by elevated game — right-click tray -> Restart as administrator",
+        );
+        self.last_elevated_notice = Some((game.exe.clone(), Instant::now()));
+        true
     }
 
     fn run(&mut self) {
@@ -1242,7 +1279,11 @@ impl Engine {
             } else {
                 let exe = game_name.as_deref().unwrap_or("game");
                 self.notifier.set_status(&format!("ringclip - buffering {exe}"));
-                if !restarted {
+                let warned_elevated = game
+                    .as_ref()
+                    .map(|g| self.check_game_elevation(g))
+                    .unwrap_or(false);
+                if !restarted && !warned_elevated {
                     let should_notify = match &self.last_start_notice {
                         Some((last_exe, at)) => {
                             last_exe != exe || at.elapsed() >= Duration::from_secs(15)
@@ -1332,6 +1373,7 @@ impl Engine {
                             }
                             DetectorEvent::Started(g) => {
                                 self.current_game = Some(g.clone());
+                                self.check_game_elevation(&g);
                                 if !desktop {
                                     tracing::info!(exe = %g.exe, "foreground game changed; continuing buffer");
                                     game_name = Some(g.exe);

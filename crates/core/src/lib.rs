@@ -8,10 +8,12 @@ pub mod config;
 pub mod hotkey;
 pub mod nalu;
 pub mod pcm;
+pub mod privilege;
 pub mod ring;
 
 pub use clock::{PrecisionTimer, QpcClock, UNITS_PER_SEC};
 pub use config::{AudioMode, Config, MicMode, VideoCodec};
 pub use hotkey::{Hotkey, parse_hotkey};
 pub use pcm::{PcmFormat, PcmKind};
+pub use privilege::{is_process_higher_integrity, is_self_elevated};
 pub use ring::{AUDIO_TRACKS, ClipSnapshot, EncodedSample, RingBuffer, SampleRef};
