@@ -108,22 +108,27 @@ fn single_instance_guard() -> Option<InstanceGuard> {
     use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
     use windows::Win32::System::Threading::CreateMutexW;
     use windows::core::w;
-    unsafe {
-        match CreateMutexW(None, false, w!("Local\\ringclip-single-instance")) {
-            Ok(handle) => {
-                if GetLastError() == ERROR_ALREADY_EXISTS {
-                    let _ = windows::Win32::Foundation::CloseHandle(handle);
-                    None
-                } else {
-                    Some(InstanceGuard(Some(handle)))
+    // Retry a few times: after an in-place update the previous process may
+    // not have released the mutex yet when this process first checks.
+    for _ in 0..20 {
+        unsafe {
+            match CreateMutexW(None, false, w!("Local\\ringclip-single-instance")) {
+                Ok(handle) => {
+                    if GetLastError() == ERROR_ALREADY_EXISTS {
+                        let _ = windows::Win32::Foundation::CloseHandle(handle);
+                    } else {
+                        return Some(InstanceGuard(Some(handle)));
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "cannot create the single-instance mutex; continuing");
+                    return Some(InstanceGuard(None));
                 }
             }
-            Err(e) => {
-                tracing::warn!(error = %e, "cannot create the single-instance mutex; continuing");
-                Some(InstanceGuard(None))
-            }
         }
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
+    None
 }
 
 /// Opens a file or folder with its default Windows handler.

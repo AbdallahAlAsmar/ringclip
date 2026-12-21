@@ -532,13 +532,23 @@ fn install_and_restart(new_exe: &Path) -> Result<(), String> {
         let _ = std::fs::rename(&old, &current);
         return Err(format!("cannot install the update: {e}"));
     }
-    let _ = std::fs::remove_file(new_exe);
-    let spawned = std::process::Command::new(&current)
-        .arg("--wait-pid")
-        .arg(std::process::id().to_string())
-        .spawn();
-    match spawned {
-        Ok(_) => Ok(()),
+    // Keep the downloaded file for inspection.
+    tracing::info!(path = %current.display(), new_exe = %new_exe.display(), "spawning updated executable");
+    let pid = std::process::id().to_string();
+    let current_str = current.to_string_lossy().to_string();
+    // Use `cmd /c start` to launch the new instance detached. CreateProcess
+    // returns ERROR_NOT_SUPPORTED (50) for the in-place swap in this app, but
+    // `start` launches the same image reliably.
+    let status = std::process::Command::new("cmd")
+        .args(["/c", "start", "", &current_str, "--wait-pid", &pid])
+        .status();
+    match status {
+        Ok(s) if s.success() => Ok(()),
+        Ok(s) => {
+            let _ = std::fs::remove_file(&current);
+            let _ = std::fs::rename(&old, &current);
+            Err(format!("cannot start the new version: cmd exited with {s}"))
+        }
         Err(e) => {
             let _ = std::fs::remove_file(&current);
             let _ = std::fs::rename(&old, &current);
@@ -564,6 +574,8 @@ pub fn prepare_startup() {
                     let _ = CloseHandle(handle);
                 }
             }
+            // Give the OS time to release the single-instance mutex.
+            std::thread::sleep(std::time::Duration::from_millis(500));
         }
     }
 }
