@@ -1,0 +1,607 @@
+//! Native Win32 tray application shell: hidden message window, system tray
+//! icon with notifications, global hotkey and a minimal settings window.
+//!
+//! Everything here uses plain Win32 APIs (no UI toolkit) so the memory and
+//! CPU footprint stays minimal. Callbacks run on the UI thread inside the
+//! message loop started by [`TrayApp::run`].
+
+mod icon;
+mod settings;
+
+use ringclip_core::{Config, hotkey::parse_hotkey};
+use std::sync::Once;
+use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::{COLOR_3DFACE, COLOR_WINDOW};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    HOT_KEY_MODIFIERS, RegisterHotKey, UnregisterHotKey,
+};
+use windows::Win32::UI::Shell::{
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_ERROR, NIIF_INFO, NIIF_WARNING, NIM_ADD,
+    NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, NOTIFY_ICON_DATA_FLAGS, NIN_SELECT,
+    Shell_NotifyIconW,
+};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{PCWSTR, w};
+
+use settings::open_settings_window;
+
+/// Tray notification severity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeKind {
+    /// Informational balloon.
+    Info,
+    /// Warning balloon (for example a missing audio device).
+    Warning,
+    /// Error balloon (for example no hardware encoder).
+    Error,
+}
+
+/// Context menu / tray commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuAction {
+    /// "Save clip now" was chosen.
+    SaveClip,
+    /// "Open clips folder" was chosen.
+    OpenClipsFolder,
+    /// "Play last clip" was chosen.
+    PlayLastClip,
+    /// "Settings..." was chosen (also fired by a left click on the tray icon).
+    OpenSettings,
+    /// "Check for updates..." was chosen.
+    CheckUpdates,
+    /// "Exit" was chosen.
+    Exit,
+}
+
+/// UI callbacks. All closures run on the UI thread.
+pub struct UiCallbacks {
+    /// Global hotkey pressed.
+    pub on_hotkey: Box<dyn FnMut()>,
+    /// Tray menu / icon action.
+    pub on_menu: Box<dyn FnMut(MenuAction)>,
+    /// Save button in the settings window. Returns `Err(message)` to keep the
+    /// dialog open and show the message.
+    pub on_save_settings: Box<dyn FnMut(Config) -> Result<(), String>>,
+}
+
+impl Default for UiCallbacks {
+    fn default() -> Self {
+        Self {
+            on_hotkey: Box::new(|| {}),
+            on_menu: Box::new(|_| {}),
+            on_save_settings: Box::new(|_| Ok(())),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Window messages and IDs
+// ---------------------------------------------------------------------------
+
+/// `WM_APP + 1`: tray icon callback.
+const WM_TRAY: u32 = 0x8000 + 1;
+/// `WM_APP + 2`: show a balloon notification (lparam = `Box<Notice>`).
+const WM_APP_NOTIFY: u32 = 0x8000 + 2;
+/// `WM_APP + 3`: set the tray tooltip (lparam = `Box<String>`).
+const WM_APP_STATUS: u32 = 0x8000 + 3;
+/// `WM_APP + 4`: open the settings window (sent by a second app start).
+const WM_APP_ACTIVATE: u32 = 0x8000 + 4;
+const TRAY_CLASS: PCWSTR = w!("RingClipTrayWindow");
+const TRAY_UID: u32 = 1;
+const HOTKEY_ID: i32 = 0x5243;
+const MENU_SAVE: usize = 1001;
+const MENU_SETTINGS: usize = 1002;
+const MENU_EXIT: usize = 1003;
+const MENU_FOLDER: usize = 1004;
+const MENU_PLAY: usize = 1005;
+const MENU_UPDATE: usize = 1006;
+
+/// Maximum number of `WM_APP_NOTIFY` payloads that can be queued.
+struct Notice {
+    kind: NoticeKind,
+    title: String,
+    body: String,
+}
+
+/// Thread-safe handle used by worker threads to talk to the UI.
+#[derive(Clone)]
+pub struct Notifier {
+    hwnd: isize,
+}
+
+// PostMessageW is thread-safe; the handle is only used as an opaque id.
+unsafe impl Send for Notifier {}
+
+impl Notifier {
+    /// Shows a tray balloon notification.
+    pub fn notify(&self, kind: NoticeKind, title: &str, body: &str) {
+        let payload = Box::new(Notice {
+            kind,
+            title: title.to_string(),
+            body: body.to_string(),
+        });
+        let ptr = Box::into_raw(payload) as isize;
+        let res = unsafe {
+            PostMessageW(
+                Some(HWND(self.hwnd as *mut _)),
+                WM_APP_NOTIFY,
+                WPARAM(0),
+                LPARAM(ptr),
+            )
+        };
+        if res.is_err() {
+            // Window is gone; reclaim the payload.
+            unsafe {
+                drop(Box::from_raw(ptr as *mut Notice));
+            }
+        }
+    }
+
+    /// Asks the UI thread to close the tray window and end the message loop.
+    pub fn quit(&self) {
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(self.hwnd as *mut _)),
+                WM_CLOSE,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+
+    /// Updates the tray tooltip text.
+    pub fn set_status(&self, text: &str) {
+        let payload = Box::new(text.to_string());
+        let ptr = Box::into_raw(payload) as isize;
+        let res = unsafe {
+            PostMessageW(
+                Some(HWND(self.hwnd as *mut _)),
+                WM_APP_STATUS,
+                WPARAM(0),
+                LPARAM(ptr),
+            )
+        };
+        if res.is_err() {
+            unsafe {
+                drop(Box::from_raw(ptr as *mut String));
+            }
+        }
+    }
+}
+
+/// State owned by the tray window (lives on the UI thread).
+pub(crate) struct UiShared {
+    pub(crate) hwnd: HWND,
+    pub(crate) config: Config,
+    pub(crate) callbacks: UiCallbacks,
+    pub(crate) hotkey_registered: bool,
+    pub(crate) settings_hwnd: HWND,
+}
+
+impl UiShared {
+    pub(crate) fn notifier(&self) -> Notifier {
+        Notifier {
+            hwnd: self.hwnd.0 as isize,
+        }
+    }
+
+    /// Registers the configured global hotkey. Returns a message on failure.
+    pub(crate) fn apply_hotkey(&mut self) -> Result<(), String> {
+        unsafe {
+            if self.hotkey_registered {
+                let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_ID);
+                self.hotkey_registered = false;
+            }
+            let hk = parse_hotkey(&self.config.hotkey)
+                .ok_or_else(|| format!("invalid hotkey \"{}\"", self.config.hotkey))?;
+            let modifiers = HOT_KEY_MODIFIERS(hk.modifiers | ringclip_core::hotkey::MOD_NOREPEAT);
+            RegisterHotKey(Some(self.hwnd), HOTKEY_ID, modifiers, hk.vk)
+                .map_err(|e| format!("hotkey {} is already in use ({e})", hk.label()))?;
+            self.hotkey_registered = true;
+            Ok(())
+        }
+    }
+}
+
+pub(crate) unsafe fn shared_from(hwnd: HWND) -> Option<&'static mut UiShared> {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut UiShared;
+    if ptr.is_null() {
+        None
+    } else {
+        Some(unsafe { &mut *ptr })
+    }
+}
+
+/// Copies a Rust string into a fixed UTF-16 buffer, zero-terminated.
+pub(crate) fn copy_wide(dst: &mut [u16], src: &str) {
+    dst.fill(0);
+    let max = dst.len().saturating_sub(1);
+    for (slot, unit) in dst.iter_mut().take(max).zip(src.encode_utf16()) {
+        *slot = unit;
+    }
+}
+
+/// Null-terminated UTF-16 for Win32 calls.
+pub(crate) fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// `PCWSTR` pointing at a null-terminated UTF-16 buffer.
+pub(crate) fn pcwstr(buf: &[u16]) -> PCWSTR {
+    PCWSTR(buf.as_ptr())
+}
+
+fn register_class(
+    class_name: PCWSTR,
+    wnd_proc: WNDPROC,
+    hinstance: HMODULE,
+    background: i32,
+) -> Result<(), String> {
+    unsafe {
+        let fallback = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
+        let app_icon = icon::app_icon();
+        let icon = if app_icon.0.is_null() { fallback } else { app_icon };
+        let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: wnd_proc,
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance.into(),
+            hIcon: icon,
+            hCursor: cursor,
+            hbrBackground: windows::Win32::Graphics::Gdi::HBRUSH(
+                (background + 1) as *mut _,
+            ),
+            lpszMenuName: PCWSTR::null(),
+            lpszClassName: class_name,
+            hIconSm: icon,
+        };
+        if RegisterClassExW(&wc) == 0 {
+            // Class may already exist from an earlier TrayApp in the same process.
+            let err = windows::core::Error::from_thread();
+            if err.code() != windows::Win32::Foundation::ERROR_CLASS_ALREADY_EXISTS.into() {
+                return Err(format!("RegisterClassExW failed: {err}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Asks an already running ringclip tray app to open its settings window.
+/// Returns true when a running instance was found.
+pub fn activate_running_instance() -> bool {
+    unsafe {
+        match FindWindowW(TRAY_CLASS, None) {
+            Ok(hwnd) if !hwnd.0.is_null() => {
+                PostMessageW(Some(hwnd), WM_APP_ACTIVATE, WPARAM(0), LPARAM(0)).is_ok()
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The tray application. Create it, then call [`Self::run`] on the same thread.
+pub struct TrayApp {
+    shared: *mut UiShared,
+    icon_handle: windows::Win32::UI::WindowsAndMessaging::HICON,
+}
+
+static INIT_UI: Once = Once::new();
+
+impl TrayApp {
+    /// Creates the hidden tray window, adds the tray icon and registers the
+    /// configured global hotkey.
+    pub fn new(config: Config, callbacks: UiCallbacks) -> Result<Self, String> {
+        unsafe {
+            // COM is needed for the folder picker dialog (STA on the UI thread).
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let mut config = config;
+        config.normalize();
+        let class_name = wide("RingClipTrayWindow");
+        let hinstance = unsafe { GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW: {e}"))? };
+        INIT_UI.call_once(|| {
+            // Registered once per process; the class outlives individual TrayApp instances.
+            let _ = register_class(pcwstr(&class_name), Some(tray_proc), hinstance, COLOR_WINDOW.0);
+        });
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                pcwstr(&class_name),
+                w!("ringclip"),
+                WS_OVERLAPPED,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(hinstance.into()),
+                None,
+            )
+            .map_err(|e| format!("CreateWindowExW(tray): {e}"))?;
+
+            let shared = Box::into_raw(Box::new(UiShared {
+                hwnd,
+                config,
+                callbacks,
+                hotkey_registered: false,
+                settings_hwnd: HWND(std::ptr::null_mut()),
+            }));
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, shared as isize);
+            let shared_ref = &mut *shared;
+
+            let app_icon = icon::app_icon();
+            let icon = if app_icon.0.is_null() {
+                LoadIconW(None, IDI_APPLICATION).unwrap_or_default()
+            } else {
+                app_icon
+            };
+            let tip = "ringclip - ready";
+            add_tray_icon(hwnd, tip, icon);
+
+            let app = Self {
+                shared,
+                icon_handle: icon,
+            };
+            if let Err(msg) = shared_ref.apply_hotkey() {
+                tracing::warn!("{msg}");
+                app.notifier().notify(
+                    NoticeKind::Warning,
+                    "ringclip",
+                    &format!("{msg}. Open Settings to choose another hotkey."),
+                );
+            }
+            Ok(app)
+        }
+    }
+
+    /// Handle for worker threads to notify the user.
+    pub fn notifier(&self) -> Notifier {
+        Notifier {
+            hwnd: unsafe { (*self.shared).hwnd.0 as isize },
+        }
+    }
+
+    /// Runs the Win32 message loop until the tray window is closed / Exit is chosen.
+    pub fn run(&mut self) -> i32 {
+        unsafe {
+            let mut msg = MSG::default();
+            loop {
+                let r = GetMessageW(&mut msg, None, 0, 0);
+                if !r.as_bool() {
+                    break;
+                }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        self.cleanup();
+        0
+    }
+
+    /// Asks the UI thread to exit the message loop (thread-safe).
+    pub fn request_quit(&self) {
+        let hwnd = unsafe { (*self.shared).hwnd };
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    fn cleanup(&mut self) {
+        unsafe {
+            let shared = &mut *self.shared;
+            if IsWindow(Some(shared.hwnd)).as_bool() {
+                if shared.hotkey_registered {
+                    let _ = UnregisterHotKey(Some(shared.hwnd), HOTKEY_ID);
+                    shared.hotkey_registered = false;
+                }
+                let nid = zeroed_nid(shared.hwnd);
+                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+                let _ = DestroyWindow(shared.hwnd);
+            }
+            let _ = self.icon_handle;
+            drop(Box::from_raw(self.shared));
+        }
+    }
+}
+
+impl Drop for TrayApp {
+    fn drop(&mut self) {
+        // If run() never happened (or returned early), still remove the tray icon.
+        if !self.shared.is_null() {
+            let shared = unsafe { &*self.shared };
+            if unsafe { IsWindow(Some(shared.hwnd)).as_bool() } {
+                unsafe {
+                    let nid = zeroed_nid(shared.hwnd);
+                    let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+                    if shared.hotkey_registered {
+                        let _ = UnregisterHotKey(Some(shared.hwnd), HOTKEY_ID);
+                    }
+                    let _ = DestroyWindow(shared.hwnd);
+                }
+            }
+        }
+    }
+}
+
+fn zeroed_nid(hwnd: HWND) -> NOTIFYICONDATAW {
+    let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = TRAY_UID;
+    nid
+}
+
+unsafe fn add_tray_icon(hwnd: HWND, tip: &str, icon: windows::Win32::UI::WindowsAndMessaging::HICON) {
+    unsafe {
+        let mut nid = zeroed_nid(hwnd);
+        nid.uFlags = NOTIFY_ICON_DATA_FLAGS(NIF_ICON.0 | NIF_MESSAGE.0 | NIF_TIP.0);
+        nid.uCallbackMessage = WM_TRAY;
+        nid.hIcon = icon;
+        copy_wide(&mut nid.szTip, tip);
+        let ok = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
+        if !ok {
+            tracing::warn!("Shell_NotifyIconW(NIM_ADD) failed");
+        }
+    }
+}
+
+unsafe fn update_tooltip(hwnd: HWND, tip: &str) {
+    unsafe {
+        let mut nid = zeroed_nid(hwnd);
+        nid.uFlags = NOTIFY_ICON_DATA_FLAGS(NIF_TIP.0);
+        copy_wide(&mut nid.szTip, tip);
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+}
+
+unsafe fn show_balloon(hwnd: HWND, kind: NoticeKind, title: &str, body: &str) {
+    unsafe {
+        let mut nid = zeroed_nid(hwnd);
+        nid.uFlags = NOTIFY_ICON_DATA_FLAGS(NIF_INFO.0);
+        nid.dwInfoFlags = match kind {
+            NoticeKind::Info => NIIF_INFO,
+            NoticeKind::Warning => NIIF_WARNING,
+            NoticeKind::Error => NIIF_ERROR,
+        };
+        copy_wide(&mut nid.szInfoTitle, title);
+        copy_wide(&mut nid.szInfo, body);
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+}
+
+unsafe fn show_tray_menu(hwnd: HWND) {
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else {
+            return;
+        };
+        let hotkey = shared_from(hwnd)
+            .map(|s| s.config.hotkey.clone())
+            .unwrap_or_default();
+        let save_text = if hotkey.is_empty() {
+            "Save clip now".to_string()
+        } else {
+            format!("Save clip now\t{hotkey}")
+        };
+        let save_wide = wide(&save_text);
+        let _ = AppendMenuW(menu, MF_STRING, MENU_SAVE, pcwstr(&save_wide));
+        let _ = AppendMenuW(menu, MF_STRING, MENU_FOLDER, w!("Open clips folder"));
+        let _ = AppendMenuW(menu, MF_STRING, MENU_PLAY, w!("Play last clip"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, w!("Settings..."));
+        let _ = AppendMenuW(menu, MF_STRING, MENU_UPDATE, w!("Check for updates..."));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, MENU_EXIT, w!("Exit"));
+        // Bold default item: Enter or a double click saves a clip.
+        let _ = SetMenuDefaultItem(menu, MENU_SAVE as u32, 0);
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        // Required so the menu closes when the user clicks elsewhere.
+        let _ = SetForegroundWindow(hwnd);
+        let chosen = TrackPopupMenu(
+            menu,
+            TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_RETURNCMD,
+            pt.x,
+            pt.y,
+            Some(0),
+            hwnd,
+            None,
+        );
+        let _ = DestroyMenu(menu);
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        let action = match chosen.0 as usize {
+            MENU_SAVE => Some(MenuAction::SaveClip),
+            MENU_FOLDER => Some(MenuAction::OpenClipsFolder),
+            MENU_PLAY => Some(MenuAction::PlayLastClip),
+            MENU_SETTINGS => Some(MenuAction::OpenSettings),
+            MENU_UPDATE => Some(MenuAction::CheckUpdates),
+            MENU_EXIT => Some(MenuAction::Exit),
+            _ => None,
+        };
+        if let Some(action) = action {
+            dispatch_action(hwnd, action);
+        }
+    }
+}
+
+unsafe fn dispatch_action(hwnd: HWND, action: MenuAction) {
+    unsafe {
+        let Some(shared) = shared_from(hwnd) else {
+            return;
+        };
+        if action == MenuAction::OpenSettings {
+            open_settings_window(shared);
+            return;
+        }
+        (shared.callbacks.on_menu)(action);
+    }
+}
+
+unsafe extern "system" fn tray_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_HOTKEY => {
+                if let Some(shared) = shared_from(hwnd) {
+                    (shared.callbacks.on_hotkey)();
+                }
+                LRESULT(0)
+            }
+            WM_TRAY => {
+                let event = (lparam.0 & 0xFFFF) as u32;
+                match event {
+                    WM_RBUTTONUP | WM_CONTEXTMENU => show_tray_menu(hwnd),
+                    WM_LBUTTONUP | WM_LBUTTONDBLCLK | NIN_SELECT => {
+                        dispatch_action(hwnd, MenuAction::OpenSettings)
+                    }
+                    _ => {}
+                }
+                LRESULT(0)
+            }
+            WM_APP_NOTIFY => {
+                let ptr = lparam.0 as *mut Notice;
+                if !ptr.is_null() {
+                    let notice = Box::from_raw(ptr);
+                    show_balloon(hwnd, notice.kind, &notice.title, &notice.body);
+                }
+                LRESULT(0)
+            }
+            WM_APP_STATUS => {
+                let ptr = lparam.0 as *mut String;
+                if !ptr.is_null() {
+                    let text = Box::from_raw(ptr);
+                    update_tooltip(hwnd, &text);
+                }
+                LRESULT(0)
+            }
+            WM_APP_ACTIVATE => {
+                dispatch_action(hwnd, MenuAction::OpenSettings);
+                LRESULT(0)
+            }
+            WM_CLOSE => {
+                let _ = DestroyWindow(hwnd);
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+}
+
+// Keep imports used by sibling modules reachable.
+#[allow(dead_code)]
+fn _unused() {
+    let _ = (COLOR_WINDOW, COLOR_3DFACE);
+}

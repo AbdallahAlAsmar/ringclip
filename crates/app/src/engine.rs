@@ -1,0 +1,1305 @@
+//! Replay engine: capture session, audio threads, ring buffer and MP4 flush.
+//!
+//! One engine thread owns the capture session. Detector events, hotkey
+//! presses and config changes arrive as [`EngineCommand`]s on a channel. The
+//! capture loop polls commands between frames, so a hotkey flush runs within
+//! one frame interval; the actual muxing happens on a separate thread and
+//! uses a cheap `Arc` snapshot of the ring buffer.
+
+use ringclip_audio::{AudioCapture, AudioSource, PcmChunk};
+use ringclip_capture::{CaptureError, DesktopCapture, Grab};
+use ringclip_core::ring::{TRACK_LOOPBACK, TRACK_MIC};
+use ringclip_core::{
+    AUDIO_TRACKS, AudioMode, ClipSnapshot, Config, EncodedSample, PcmFormat, PrecisionTimer,
+    QpcClock, RingBuffer, VideoCodec,
+};
+use ringclip_detector::{DetectorEvent, GameMatch, GameRules, normalize_exe};
+use ringclip_encoder::{
+    AacEncoder, CrossAdapterBridge, EncodeError, HardwareVideoEncoder, Nv12Converter,
+    VideoEncoderConfig, open_secondary_encoder,
+};
+use ringclip_muxer::{AudioTrack, VideoTrack};
+use ringclip_ui::{NoticeKind, Notifier};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
+use std::sync::{Arc, Mutex, RwLock};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// Commands processed by the engine thread.
+pub enum EngineCommand {
+    /// Save the current replay buffer as an `.mp4` clip (hotkey / tray menu).
+    Flush,
+    /// Settings were saved; apply them live where possible.
+    UpdateConfig(Box<Config>),
+    /// Event from the game detector.
+    Detector(DetectorEvent),
+    /// Stop the engine thread.
+    Shutdown,
+}
+
+/// Starts the engine thread. `last_clip` receives the path of the most
+/// recently saved clip (for the tray menu).
+pub fn spawn(
+    config: Config,
+    rx: Receiver<EngineCommand>,
+    notifier: Notifier,
+    rules: Arc<RwLock<GameRules>>,
+    last_clip: Arc<Mutex<Option<PathBuf>>>,
+) -> JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("ringclip-engine".into())
+        .spawn(move || engine_main(config, rx, notifier, rules, last_clip))
+        .expect("spawn engine thread")
+}
+
+// ---------------------------------------------------------------------------
+// Capture session (video + audio + ring buffer)
+// ---------------------------------------------------------------------------
+
+/// Metadata of one audio track, published by its capture thread.
+#[derive(Clone)]
+pub struct AudioTrackMeta {
+    /// PCM layout fed to the AAC encoder.
+    pub format: PcmFormat,
+    /// AudioSpecificConfig reported by the encoder (may be empty).
+    pub asc: Vec<u8>,
+    /// WASAPI endpoint id.
+    pub device: String,
+}
+
+/// Audio track metadata for all tracks (index = track id).
+#[derive(Clone, Default)]
+pub struct AudioTrackMetas {
+    /// Per-track metadata; `None` when the track is disabled or failed to open.
+    pub tracks: [Option<AudioTrackMeta>; AUDIO_TRACKS],
+}
+
+/// Video track properties of a session.
+#[derive(Clone, Copy, Debug)]
+pub struct VideoMeta {
+    /// H.264 or HEVC.
+    pub codec: VideoCodec,
+    /// Coded width (even).
+    pub width: u32,
+    /// Coded height (even).
+    pub height: u32,
+    /// Frame rate.
+    pub fps: u32,
+}
+
+/// Why a session could not be created.
+#[derive(Debug, Clone)]
+pub enum SessionError {
+    /// No hardware encoder MFT exists for the codec (fail fast, never CPU).
+    NoHardware(String),
+    /// Any other startup failure.
+    Start(String),
+}
+
+/// Why a capture tick ended the session.
+#[derive(Debug, Clone)]
+pub enum TickError {
+    /// Desktop layout changed; restart the session with the new size.
+    Restart(String),
+    /// Capture or encoder failed; stop the buffer.
+    Interrupted(String),
+}
+
+/// A running capture pipeline: desktop duplication -> GPU converter ->
+/// hardware encoder -> compressed ring buffer, plus WASAPI audio threads.
+pub struct CaptureSession {
+    capture: DesktopCapture,
+    encoder: HardwareVideoEncoder,
+    converter: Nv12Converter,
+    /// Present when the encoder runs on a second GPU adapter (hybrid systems).
+    bridge: Option<CrossAdapterBridge>,
+    ring: Arc<Mutex<RingBuffer>>,
+    audio_metas: Arc<Mutex<AudioTrackMetas>>,
+    audio_stop: Arc<AtomicBool>,
+    audio_threads: Vec<JoinHandle<()>>,
+    clock: QpcClock,
+    /// QPC origin of the video PTS timeline (shared with audio).
+    start_qpc: i64,
+    frame_index: i64,
+    /// Extra PTS added after a late frame so stalls stay on the video timeline.
+    pts_offset_100ns: i64,
+    gop_frames: i64,
+    video: VideoMeta,
+    /// Sub-millisecond frame pacing without busy waiting.
+    timer: Option<PrecisionTimer>,
+}
+
+impl CaptureSession {
+    /// Creates the D3D11 device / desktop duplication, opens the matching
+    /// hardware encoder on that adapter, sets up the GPU color converter,
+    /// starts the audio capture threads and creates the ring buffer.
+    pub fn start(
+        cfg: &Config,
+        notifier: Option<Notifier>,
+        game_pid: Option<u32>,
+    ) -> Result<Self, SessionError> {
+        let capture = DesktopCapture::new().map_err(|e| SessionError::Start(e.to_string()))?;
+        let (surface_w, surface_h) = capture.surface_size();
+        let (width, height) = capture.video_size();
+        let fps = if cfg.fps == 30 { 30 } else { 60 };
+        let bitrate_kbps = cfg.bitrate_for(width, height);
+        let gop_frames = (fps as i64 * 2).max(1); // 2 second GOP: GOP-aligned clips lose at most 2 s
+        let enc_cfg = VideoEncoderConfig {
+            codec: cfg.codec,
+            width,
+            height,
+            fps,
+            bitrate_bps: bitrate_kbps.saturating_mul(1000),
+            gop_frames: gop_frames as u32,
+        };
+        let mut bridge: Option<CrossAdapterBridge> = None;
+        let mut encode_device = capture.device();
+        let mut encode_context = capture.context();
+        let force_secondary = std::env::var_os("RINGCLIP_TEST_SECONDARY_ENCODER").is_some();
+        let direct = if force_secondary {
+            Err(EncodeError::Encoder("secondary encoder forced by test hook".into()))
+        } else {
+            HardwareVideoEncoder::open(&capture.device(), capture.adapter_luid(), enc_cfg)
+        };
+        let encoder = match direct {
+            Ok(enc) => enc,
+            Err(EncodeError::NoHardwareEncoder(msg)) => return Err(SessionError::NoHardware(msg)),
+            Err(first_err) => {
+                // Hybrid systems: the capture GPU may have no encoder while the
+                // other GPU (for example Intel Quick Sync) has one. Copy frames
+                // on the GPU to a second device and encode there.
+                tracing::warn!(error = %first_err, "no encoder on the capture GPU; trying other GPU adapters");
+                let allow_capture_adapter = force_secondary;
+                match open_secondary_encoder(
+                    &capture.device(),
+                    &capture.context(),
+                    capture.adapter_luid(),
+                    surface_w,
+                    surface_h,
+                    enc_cfg,
+                    allow_capture_adapter,
+                ) {
+                    Ok(remote) => {
+                        tracing::info!(
+                            encode_adapter = %remote.adapter_name,
+                            encoder = %remote.encoder.name(),
+                            "captured frames are copied to the encoder GPU"
+                        );
+                        encode_device = remote.bridge.encode_device();
+                        encode_context = remote.bridge.encode_context();
+                        bridge = Some(remote.bridge);
+                        remote.encoder
+                    }
+                    Err(second_err) => {
+                        return Err(SessionError::Start(format!(
+                            "hardware encoder: {first_err} (other GPU adapters: {second_err})"
+                        )));
+                    }
+                }
+            }
+        };
+        let converter = Nv12Converter::new(
+            &encode_device,
+            &encode_context,
+            surface_w,
+            surface_h,
+            width,
+            height,
+            fps,
+            capture.rotation_degrees(),
+        )
+        .map_err(|e| SessionError::Start(e.to_string()))?;
+
+        let clock = QpcClock::new();
+        // One origin for video and audio: video PTS 0 is this QPC instant.
+        let epoch_qpc = clock.now();
+        let ring = Arc::new(Mutex::new(RingBuffer::new(
+            cfg.buffer_duration_100ns(),
+            cfg.memory_cap_bytes(),
+        )));
+        let audio_metas = Arc::new(Mutex::new(AudioTrackMetas::default()));
+        let audio_stop = Arc::new(AtomicBool::new(false));
+        let mut audio_threads = Vec::new();
+        if cfg.loopback_audio {
+            let (source, description) = loopback_source(cfg, game_pid);
+            tracing::info!(audio = %description, "system audio source");
+            audio_threads.push(spawn_audio_thread(
+                TRACK_LOOPBACK,
+                source,
+                None,
+                epoch_qpc,
+                clock,
+                ring.clone(),
+                audio_metas.clone(),
+                audio_stop.clone(),
+                notifier.clone(),
+            ));
+        }
+        if cfg.microphone {
+            audio_threads.push(spawn_audio_thread(
+                TRACK_MIC,
+                AudioSource::Microphone,
+                Some(cfg.microphone_device.clone()),
+                epoch_qpc,
+                clock,
+                ring.clone(),
+                audio_metas.clone(),
+                audio_stop.clone(),
+                notifier.clone(),
+            ));
+        }
+        let video = VideoMeta {
+            codec: cfg.codec,
+            width,
+            height,
+            fps,
+        };
+        tracing::info!(
+            adapter = %capture.adapter_name(),
+            output = %capture.output_name(),
+            surface = format!("{surface_w}x{surface_h}"),
+            width,
+            height,
+            rotation = capture.rotation_degrees(),
+            fps,
+            bitrate_kbps,
+            encoder = %encoder.name(),
+            buffer_secs = cfg.buffer_secs,
+            memory_cap_mb = cfg.memory_cap_mb,
+            "capture session started"
+        );
+        Ok(Self {
+            capture,
+            encoder,
+            converter,
+            bridge,
+            ring,
+            audio_metas,
+            audio_stop,
+            audio_threads,
+            clock,
+            start_qpc: epoch_qpc,
+            frame_index: 0,
+            pts_offset_100ns: 0,
+            gop_frames,
+            video,
+            timer: PrecisionTimer::new(),
+        })
+    }
+
+    /// Video track properties.
+    pub fn video_meta(&self) -> VideoMeta {
+        self.video
+    }
+
+    /// Current audio track metadata.
+    pub fn audio_metas(&self) -> AudioTrackMetas {
+        self.audio_metas
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_default()
+    }
+
+    /// Shared replay buffer.
+    pub fn ring(&self) -> &Arc<Mutex<RingBuffer>> {
+        &self.ring
+    }
+
+    /// Frames submitted to the encoder so far.
+    pub fn frames(&self) -> i64 {
+        self.frame_index
+    }
+
+    /// Encoder friendly name.
+    pub fn encoder_name(&self) -> &str {
+        self.encoder.name()
+    }
+
+    /// Captured adapter name.
+    pub fn adapter_name(&self) -> &str {
+        self.capture.adapter_name()
+    }
+
+    /// Captured output device name.
+    pub fn output_name(&self) -> &str {
+        self.capture.output_name()
+    }
+
+    /// Applies a new buffer duration live.
+    pub fn set_buffer_duration(&self, duration_100ns: i64) {
+        if let Ok(mut rb) = self.ring.lock() {
+            rb.set_duration(duration_100ns);
+        }
+    }
+
+    /// Runs one frame step: grab the newest desktop frame, wait for the frame
+    /// slot, convert BGRA -> NV12 on the GPU, encode and push compressed
+    /// access units into the ring buffer.
+    ///
+    /// Blocks for at most one frame interval (33 ms at 30 fps).
+    pub fn tick(&mut self) -> Result<(), TickError> {
+        // 1. Grab the newest desktop frame (GPU -> GPU copy).
+        match self.capture.grab() {
+            Ok(Grab::NewFrame) | Ok(Grab::NoChange) => {}
+            Err(CaptureError::AccessLost(msg)) => {
+                tracing::warn!(error = %msg, "duplication lost; trying to rebuild");
+                self.capture
+                    .rebuild_duplication()
+                    .map_err(|e| TickError::Interrupted(format!("desktop duplication lost ({e})")))?;
+            }
+            Err(e) => return Err(TickError::Interrupted(e.to_string())),
+        }
+        let (vw, vh) = self.capture.video_size();
+        if (vw, vh) != (self.video.width, self.video.height) {
+            return Err(TickError::Restart(format!(
+                "desktop size changed from {}x{} to {vw}x{vh}",
+                self.video.width, self.video.height
+            )));
+        }
+
+        // 2. Wait for this frame's presentation slot (absolute cadence, no drift).
+        let frame_dur = self.frame_duration_100ns();
+        let base_pts = frame_pts(self.frame_index, self.video.fps);
+        let mut pts = base_pts + self.pts_offset_100ns;
+        let target = self.start_qpc + self.clock.ticks_for_100ns(pts);
+        loop {
+            let now = self.clock.now();
+            if now >= target {
+                break;
+            }
+            let remaining_100ns = self.clock.delta_100ns(now, target);
+            // Within 50 us of the slot: close enough, avoid busy spinning.
+            if remaining_100ns <= 500 {
+                break;
+            }
+            match &self.timer {
+                // Wait until slightly before the slot, then re-check.
+                Some(t) => t.sleep_100ns(remaining_100ns - 200),
+                None => std::thread::sleep(Duration::from_micros(
+                    ((remaining_100ns - 2_000) / 10).clamp(100, 4_000) as u64,
+                )),
+            }
+        }
+        // If we fell far behind (system stall), move the PTS forward by the
+        // lateness and re-anchor the cadence origin. Dropping the lateness
+        // would make the video timeline shorter than real time, so video
+        // would run ahead of the audio timeline.
+        let now = self.clock.now();
+        let late_100ns = self.clock.delta_100ns(target, now);
+        if late_100ns > frame_dur.saturating_mul(3) {
+            self.pts_offset_100ns = self.pts_offset_100ns.saturating_add(late_100ns);
+            pts = base_pts + self.pts_offset_100ns;
+            self.start_qpc = now - self.clock.ticks_for_100ns(pts);
+            tracing::debug!(late_ms = late_100ns as f64 / 10_000.0, "frame late; shifting frame PTS");
+        }
+
+        // 3. No desktop frame has arrived yet (desktop idle since start): wait.
+        let Some(frame_tex) = self.capture.latest_frame() else {
+            return Ok(());
+        };
+        let nv12 = match &self.bridge {
+            Some(bridge) => {
+                bridge.publish(frame_tex).map_err(|e| {
+                    TickError::Interrupted(format!("GPU frame handoff failed: {e}"))
+                })?;
+                bridge.acquire_encode().map_err(|e| {
+                    TickError::Interrupted(format!("GPU frame handoff failed: {e}"))
+                })?;
+                let converted = self.converter.convert(bridge.encode_texture());
+                bridge.release_encode();
+                converted.map_err(|e| TickError::Interrupted(e.to_string()))?
+            }
+            None => self
+                .converter
+                .convert(frame_tex)
+                .map_err(|e| TickError::Interrupted(e.to_string()))?,
+        };
+
+        // 4. Encode: first frame and every GOP boundary are forced key frames,
+        // so the ring buffer can always evict cleanly at key frames.
+        let force_key = self.frame_index == 0 || self.frame_index % self.gop_frames == 0;
+        let frames = self
+            .encoder
+            .encode_nv12_texture(&nv12, pts, force_key)
+            .map_err(|e| TickError::Interrupted(format!("hardware encoder stopped: {e}")))?;
+        if !frames.is_empty() {
+            let mut ring = self.ring.lock().unwrap_or_else(|p| p.into_inner());
+            for f in frames {
+                ring.push_video(EncodedSample::new(
+                    f.data,
+                    f.pts_100ns,
+                    f.duration_100ns,
+                    f.keyframe,
+                ));
+            }
+        }
+        self.frame_index += 1;
+        Ok(())
+    }
+
+    fn frame_duration_100ns(&self) -> i64 {
+        10_000_000 / self.video.fps.max(1) as i64
+    }
+}
+
+impl Drop for CaptureSession {
+    fn drop(&mut self) {
+        self.audio_stop.store(true, Ordering::SeqCst);
+        for handle in self.audio_threads.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// PTS (100 ns units) of frame `index` at `fps`: rounded `index * 10^7 / fps`.
+pub fn frame_pts(index: i64, fps: u32) -> i64 {
+    let fps = fps.max(1) as i128;
+    ((index as i128 * 10_000_000i128 + fps / 2) / fps) as i64
+}
+
+/// Picks the WASAPI source for the system audio track from the config.
+fn loopback_source(cfg: &Config, game_pid: Option<u32>) -> (AudioSource, String) {
+    match cfg.audio_mode {
+        AudioMode::All => (AudioSource::Loopback, "all system audio".into()),
+        AudioMode::GameOnly => match game_pid {
+            Some(pid) => (
+                AudioSource::ProcessInclude(pid),
+                format!("game only (process {pid} and its children)"),
+            ),
+            None => (
+                AudioSource::Loopback,
+                "all system audio (game-only mode has no game process)".into(),
+            ),
+        },
+        AudioMode::Exclude => match find_named_process(&cfg.audio_exclude) {
+            Some((exe, pid)) => (
+                AudioSource::ProcessExclude(pid),
+                format!("all system audio except {exe} (process {pid} and its children)"),
+            ),
+            // No listed app is running: exclude our own process (we play no
+            // game audio), so the capture stays "all system audio".
+            None => (
+                AudioSource::ProcessExclude(std::process::id()),
+                "all system audio (no excluded app is running)".into(),
+            ),
+        },
+    }
+}
+
+fn process_display_name(pid: u32) -> Option<String> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
+    use windows::core::PWSTR;
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let res = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_FORMAT(0),
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        );
+        let _ = CloseHandle(handle);
+        res.ok()?;
+        let path = String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]);
+        Some(normalize_exe(&path))
+    }
+}
+
+/// Finds the first running process whose name matches one of `names`.
+fn find_named_process(names: &[String]) -> Option<(String, u32)> {
+    use windows::Win32::System::ProcessStatus::K32EnumProcesses;
+    if names.is_empty() {
+        return None;
+    }
+    unsafe {
+        let mut ids = vec![0u32; 4096];
+        let mut needed = 0u32;
+        if !K32EnumProcesses(ids.as_mut_ptr(), (ids.len() * 4) as u32, &mut needed).as_bool() {
+            return None;
+        }
+        let count = (needed as usize / 4).min(ids.len());
+        for &pid in &ids[..count] {
+            if pid == 0 {
+                continue;
+            }
+            let Some(exe) = process_display_name(pid) else {
+                continue;
+            };
+            if names.iter().any(|entry| process_name_matches(entry, &exe)) {
+                return Some((exe, pid));
+            }
+        }
+    }
+    None
+}
+
+fn process_name_matches(entry: &str, exe: &str) -> bool {
+    let entry = normalize_exe(entry);
+    if entry.is_empty() {
+        return false;
+    }
+    let short = |s: &str| s.strip_suffix(".exe").unwrap_or(s).to_string();
+    entry == exe || short(&entry) == short(exe)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_audio_thread(
+    track: usize,
+    source: AudioSource,
+    device_id: Option<String>,
+    epoch_qpc: i64,
+    clock: QpcClock,
+    ring: Arc<Mutex<RingBuffer>>,
+    metas: Arc<Mutex<AudioTrackMetas>>,
+    stop: Arc<AtomicBool>,
+    notifier: Option<Notifier>,
+) -> JoinHandle<()> {
+    let label = if track == TRACK_LOOPBACK {
+        "System audio"
+    } else {
+        "Microphone"
+    };
+    let spawned = std::thread::Builder::new()
+        .name(format!("ringclip-audio-{track}"))
+        .spawn(move || {
+            let warn = |msg: String| {
+                tracing::warn!(track, "{msg}");
+                if let Some(n) = &notifier {
+                    n.notify(NoticeKind::Warning, label, &msg);
+                }
+            };
+            // Device client and MFT are both created and used on this thread (MTA).
+            let filtered = matches!(
+                source,
+                AudioSource::ProcessInclude(_) | AudioSource::ProcessExclude(_)
+            );
+            let opened = match AudioCapture::open_device(source, device_id.as_deref()) {
+                Ok(c) => Ok(c),
+                Err(e) if filtered => {
+                    warn(format!(
+                        "{label}: app audio filter could not start ({e}); recording all system audio instead"
+                    ));
+                    AudioCapture::open_device(AudioSource::Loopback, None)
+                }
+                Err(e) => Err(e),
+            };
+            let mut capture = match opened {
+                Ok(c) => c,
+                Err(e) => {
+                    warn(format!("{label} capture unavailable: {e}"));
+                    return;
+                }
+            };
+            let format = capture.format();
+            let mut encoder = match AacEncoder::new(format) {
+                Ok(e) => e,
+                Err(e) => {
+                    warn(format!("{label}: AAC encoder unavailable: {e}"));
+                    return;
+                }
+            };
+            {
+                let meta = AudioTrackMeta {
+                    format,
+                    asc: encoder.asc().to_vec(),
+                    device: capture.device_id().to_string(),
+                };
+                if let Ok(mut m) = metas.lock() {
+                    m.tracks[track] = Some(meta);
+                }
+            }
+            if let Err(e) = capture.start() {
+                warn(format!("{label} capture could not start: {e}"));
+                return;
+            }
+            tracing::info!(
+                track,
+                sample_rate = format.sample_rate,
+                channels = format.channels,
+                kind = ?format.kind,
+                "audio capture started"
+            );
+            let mut chunks: Vec<PcmChunk> = Vec::new();
+            while !stop.load(Ordering::Relaxed) {
+                chunks.clear();
+                match capture.drain(&mut chunks) {
+                    Ok(()) => {
+                        for chunk in chunks.drain(..) {
+                            // WASAPI QPC position of the packet start, relative
+                            // to the session epoch shared with video frame 0.
+                            let pts = clock.delta_100ns(epoch_qpc, chunk.qpc_ticks).max(0);
+                            match encoder.encode(&chunk.data, chunk.frames, pts) {
+                                Ok(samples) => {
+                                    if !samples.is_empty() {
+                                        if let Ok(mut r) = ring.lock() {
+                                            for s in samples {
+                                                r.push_audio(track, s);
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(e) => tracing::warn!(track, error = %e, "AAC encode failed"),
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        warn(format!("{label} capture failed: {e}"));
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            capture.stop();
+            tracing::info!(track, frames_out = encoder.frames_out(), "audio capture stopped");
+        });
+    match spawned {
+        Ok(h) => h,
+        Err(e) => {
+            tracing::error!("cannot spawn audio thread: {e}");
+            thread::empty()
+        }
+    }
+}
+
+mod thread {
+    use std::thread::JoinHandle;
+
+    /// A finished thread handle used when spawning a thread fails.
+    pub fn empty() -> JoinHandle<()> {
+        std::thread::spawn(|| {})
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Clip saving
+// ---------------------------------------------------------------------------
+
+fn timestamp_name() -> String {
+    use windows::Win32::Foundation::SYSTEMTIME;
+    use windows::Win32::System::SystemInformation::GetLocalTime;
+    let st: SYSTEMTIME = unsafe { GetLocalTime() };
+    format!(
+        "{:04}{:02}{:02}_{:02}{:02}{:02}",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+    )
+}
+
+/// File-name-safe game name: lower-case letters, digits and `-`; other
+/// characters become `_`; at most 32 characters.
+fn game_slug(game: Option<&str>) -> Option<String> {
+    let raw = game?.trim();
+    let stem = match raw.len().checked_sub(4) {
+        Some(cut) if raw.is_char_boundary(cut) && raw[cut..].eq_ignore_ascii_case(".exe") => &raw[..cut],
+        _ => raw,
+    };
+    let mut out = String::new();
+    for ch in stem.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' {
+            out.push(ch.to_ascii_lowercase());
+        } else if !out.ends_with('_') {
+            out.push('_');
+        }
+        if out.len() >= 32 {
+            break;
+        }
+    }
+    let out = out.trim_matches('_').to_string();
+    if out.is_empty() { None } else { Some(out) }
+}
+
+fn clip_path(dir: &Path, game: Option<&str>) -> PathBuf {
+    let stamp = timestamp_name();
+    let base = match game_slug(game) {
+        Some(slug) => format!("ringclip_{slug}_{stamp}"),
+        None => format!("ringclip_{stamp}"),
+    };
+    let mut path = dir.join(format!("{base}.mp4"));
+    let mut n = 1;
+    while path.exists() {
+        path = dir.join(format!("{base}_{n}.mp4"));
+        n += 1;
+    }
+    path
+}
+
+/// Writes the snapshot + metadata to an MP4 file.
+fn mux_snapshot(
+    path: &Path,
+    snapshot: &ClipSnapshot,
+    video_meta: VideoMeta,
+    metas: &AudioTrackMetas,
+) -> Result<ringclip_muxer::MuxSummary, String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        }
+    }
+    let video = VideoTrack {
+        codec: video_meta.codec,
+        width: video_meta.width,
+        height: video_meta.height,
+        fps_num: video_meta.fps,
+        fps_den: 1,
+        samples: &snapshot.video,
+    };
+    let mut audio: Vec<AudioTrack<'_>> = Vec::new();
+    for (t, meta) in metas.tracks.iter().enumerate() {
+        if let Some(meta) = meta {
+            let samples = &snapshot.audio[t];
+            if samples.is_empty() {
+                continue;
+            }
+            audio.push(AudioTrack {
+                sample_rate: meta.format.sample_rate,
+                channels: meta.format.channels,
+                asc: if meta.asc.is_empty() {
+                    None
+                } else {
+                    Some(meta.asc.as_slice())
+                },
+                samples,
+            });
+        }
+    }
+    ringclip_muxer::write_mp4(path, &video, &audio).map_err(|e| e.to_string())
+}
+
+/// Spawns a background thread that muxes the current snapshot to disk.
+fn flush_clip(
+    session: &CaptureSession,
+    cfg: &Config,
+    notifier: &Notifier,
+    game: Option<&str>,
+    last_clip: &Arc<Mutex<Option<PathBuf>>>,
+) {
+    let snapshot = match session.ring.lock() {
+        Ok(rb) => rb.snapshot(),
+        Err(poisoned) => poisoned.into_inner().snapshot(),
+    };
+    let Some(snapshot) = snapshot else {
+        notifier.notify(
+            NoticeKind::Info,
+            "ringclip",
+            "Nothing to save yet: no key frame is buffered.",
+        );
+        return;
+    };
+    let metas = session.audio_metas();
+    let video_meta = session.video_meta();
+    let out_dir = cfg.output_path();
+    let path = clip_path(&out_dir, game);
+    let audio_tracks = metas
+        .tracks
+        .iter()
+        .enumerate()
+        .filter(|(t, m)| m.is_some() && !snapshot.audio[*t].is_empty())
+        .count();
+    tracing::info!(
+        path = %path.display(),
+        video_samples = snapshot.video.len(),
+        audio_tracks,
+        clip_secs = snapshot.duration_secs(),
+        bytes = snapshot.total_bytes(),
+        "saving clip"
+    );
+    let notifier_thread = notifier.clone();
+    let last_clip_thread = last_clip.clone();
+    let spawned = std::thread::Builder::new()
+        .name("ringclip-flush".into())
+        .spawn(move || match mux_snapshot(&path, &snapshot, video_meta, &metas) {
+            Ok(summary) => {
+                if let Ok(mut slot) = last_clip_thread.lock() {
+                    *slot = Some(path.clone());
+                }
+                tracing::info!(
+                    path = %path.display(),
+                    bytes = summary.bytes,
+                    duration_ms = summary.movie_duration_ms,
+                    video = summary.video_samples,
+                    audio = summary.audio_samples,
+                    "clip saved"
+                );
+                notifier_thread.notify(
+                    NoticeKind::Info,
+                    "Clip saved",
+                    &format!(
+                        "{} ({:.1} s, {:.1} MB)",
+                        path.display(),
+                        summary.movie_duration_ms as f64 / 1000.0,
+                        summary.bytes as f64 / 1_048_576.0
+                    ),
+                );
+            }
+            Err(e) => {
+                tracing::error!(path = %path.display(), error = %e, "clip save failed");
+                notifier_thread.notify(NoticeKind::Error, "Clip not saved", &e);
+            }
+        });
+    if let Err(e) = spawned {
+        notifier.notify(
+            NoticeKind::Error,
+            "Clip not saved",
+            &format!("cannot start save thread: {e}"),
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Engine thread
+// ---------------------------------------------------------------------------
+
+/// Why a capture session ended.
+enum SessionEnd {
+    /// The replay buffer stopped (no game, interruption, or shutdown).
+    Stopped,
+    /// The capture mode changed (game capture <-> desktop capture); restart.
+    SwitchMode,
+}
+
+struct Engine {
+    rx: Receiver<EngineCommand>,
+    notifier: Notifier,
+    rules: Arc<RwLock<GameRules>>,
+    config: Config,
+    last_clip: Arc<Mutex<Option<PathBuf>>>,
+    /// Most recent foreground game reported by the detector.
+    current_game: Option<GameMatch>,
+}
+
+fn engine_main(
+    config: Config,
+    rx: Receiver<EngineCommand>,
+    notifier: Notifier,
+    rules: Arc<RwLock<GameRules>>,
+    last_clip: Arc<Mutex<Option<PathBuf>>>,
+) {
+    let mut engine = Engine {
+        rx,
+        notifier,
+        rules,
+        config,
+        last_clip,
+        current_game: None,
+    };
+    engine.run();
+    tracing::info!("engine stopped");
+}
+
+impl Engine {
+    fn refresh_rules(&self) {
+        if let Ok(mut r) = self.rules.write() {
+            *r = GameRules::from_config(&self.config);
+        }
+    }
+
+    fn run(&mut self) {
+        // Desktop capture mode: the replay buffer starts right away.
+        if self.config.capture_desktop {
+            self.drive_session();
+        }
+        loop {
+            let cmd = match self.rx.recv_timeout(Duration::from_millis(500)) {
+                Ok(c) => c,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
+            match cmd {
+                EngineCommand::Shutdown => break,
+                EngineCommand::Flush => self.notifier.notify(
+                    NoticeKind::Info,
+                    "ringclip",
+                    "No clip to save: the replay buffer is not running. Start a game or turn on desktop capture.",
+                ),
+                EngineCommand::UpdateConfig(cfg) => {
+                    let was_desktop = self.config.capture_desktop;
+                    self.config = *cfg;
+                    self.refresh_rules();
+                    if !was_desktop && self.config.capture_desktop {
+                        // Desktop capture was turned on: start the buffer now.
+                        self.drive_session();
+                    }
+                }
+                EngineCommand::Detector(ev) => match ev {
+                    DetectorEvent::Warning(w) => tracing::warn!("{w}"),
+                    DetectorEvent::Started(game) => {
+                        self.current_game = Some(game.clone());
+                        if !self.config.auto_detect_games {
+                            tracing::info!(exe = %game.exe, "game detected, but automatic capture is disabled");
+                            continue;
+                        }
+                        if self.config.capture_desktop {
+                            continue; // The desktop buffer keeps running.
+                        }
+                        self.drive_session();
+                    }
+                    DetectorEvent::Stopped { .. } => {
+                        self.current_game = None;
+                    }
+                },
+            }
+        }
+    }
+
+    /// Runs capture sessions until the buffer stops or the capture mode changes.
+    fn drive_session(&mut self) {
+        loop {
+            let game = if self.config.capture_desktop {
+                None
+            } else {
+                if !self.config.auto_detect_games {
+                    return;
+                }
+                match self.current_game.clone() {
+                    Some(g) => Some(g),
+                    None => return,
+                }
+            };
+            let desktop = game.is_none();
+            match self.run_session(game) {
+                SessionEnd::Stopped => return,
+                SessionEnd::SwitchMode => {
+                    tracing::info!(desktop, "capture mode changed; applying it now");
+                }
+            }
+        }
+    }
+
+    /// Runs one capture session. `game` is `None` in desktop capture mode.
+    fn run_session(&mut self, game: Option<GameMatch>) -> SessionEnd {
+        let desktop = game.is_none();
+        let mut game_name = game.as_ref().map(|g| g.exe.clone());
+        let game_pid = game.as_ref().map(|g| g.pid);
+        let mut switch_mode = false;
+        loop {
+            let cfg = self.config.clone();
+            let mut session = match CaptureSession::start(&cfg, Some(self.notifier.clone()), game_pid) {
+                Ok(s) => s,
+                Err(SessionError::NoHardware(msg)) => {
+                    tracing::error!(error = %msg, "no hardware encoder");
+                    self.notifier.notify(
+                        NoticeKind::Error,
+                        "No hardware video encoder",
+                        &format!(
+                            "{msg}. Clipping is disabled; ringclip never falls back to CPU encoding."
+                        ),
+                    );
+                    return SessionEnd::Stopped;
+                }
+                Err(SessionError::Start(msg)) => {
+                    tracing::error!(error = %msg, "capture start failed");
+                    self.notifier.notify(NoticeKind::Error, "Capture could not start", &msg);
+                    return SessionEnd::Stopped;
+                }
+            };
+            if desktop {
+                self.notifier.set_status("ringclip - buffering desktop");
+            } else {
+                self.notifier.set_status(&format!(
+                    "ringclip - buffering {}",
+                    game_name.as_deref().unwrap_or("game")
+                ));
+            }
+            tracing::info!(
+                desktop,
+                exe = game_name.as_deref().unwrap_or(""),
+                pid = game_pid.unwrap_or(0),
+                "replay buffer active"
+            );
+            let mut restart: Option<String> = None;
+
+            'session: loop {
+                // Process pending commands between frames.
+                loop {
+                    match self.rx.try_recv() {
+                        Ok(EngineCommand::Shutdown) => {
+                            drop(session);
+                            self.notifier.set_status("ringclip - ready");
+                            return SessionEnd::Stopped;
+                        }
+                        Ok(EngineCommand::Flush) => flush_clip(
+                            &session,
+                            &self.config,
+                            &self.notifier,
+                            game_name.as_deref(),
+                            &self.last_clip,
+                        ),
+                        Ok(EngineCommand::UpdateConfig(new_cfg)) => {
+                            self.config = *new_cfg;
+                            self.refresh_rules();
+                            session.set_buffer_duration(self.config.buffer_duration_100ns());
+                            tracing::info!(
+                                buffer_secs = self.config.buffer_secs,
+                                capture_desktop = self.config.capture_desktop,
+                                "settings applied (codec, fps, bitrate and audio devices apply to the next session)"
+                            );
+                            if self.config.capture_desktop != desktop {
+                                switch_mode = true;
+                                break 'session;
+                            }
+                            if !self.config.auto_detect_games && !self.config.capture_desktop {
+                                break 'session;
+                            }
+                        }
+                        Ok(EngineCommand::Detector(ev)) => match ev {
+                            DetectorEvent::Stopped { exe, .. } => {
+                                self.current_game = None;
+                                if desktop {
+                                    tracing::debug!(%exe, "game left the foreground; desktop capture continues");
+                                } else {
+                                    tracing::info!(%exe, "game left the foreground; stopping buffer");
+                                    break 'session;
+                                }
+                            }
+                            DetectorEvent::Started(g) => {
+                                self.current_game = Some(g.clone());
+                                if !desktop {
+                                    tracing::info!(exe = %g.exe, "foreground game changed; continuing buffer");
+                                    game_name = Some(g.exe);
+                                }
+                            }
+                            DetectorEvent::Warning(w) => tracing::warn!("{w}"),
+                        },
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            drop(session);
+                            return SessionEnd::Stopped;
+                        }
+                    }
+                }
+                match session.tick() {
+                    Ok(()) => {}
+                    Err(TickError::Restart(reason)) => {
+                        restart = Some(reason);
+                        break 'session;
+                    }
+                    Err(TickError::Interrupted(reason)) => {
+                        tracing::warn!(error = %reason, "capture interrupted");
+                        self.notifier.notify(
+                            NoticeKind::Warning,
+                            "Capture interrupted",
+                            &format!("{reason}. The replay buffer stopped."),
+                        );
+                        break 'session;
+                    }
+                }
+            }
+
+            let frames = session.frames();
+            tracing::info!(frames, "replay buffer stopped");
+            drop(session);
+            self.notifier.set_status("ringclip - ready");
+
+            if let Some(reason) = restart {
+                tracing::info!(%reason, "restarting capture session");
+                self.notifier
+                    .set_status(&format!("ringclip - restarting capture ({reason})"));
+                std::thread::sleep(Duration::from_millis(300));
+                continue;
+            }
+            return if switch_mode {
+                SessionEnd::SwitchMode
+            } else {
+                SessionEnd::Stopped
+            };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn game_slug_is_safe_for_file_names() {
+        assert_eq!(game_slug(Some("eldenring.exe")).as_deref(), Some("eldenring"));
+        assert_eq!(game_slug(Some("My Game.EXE")).as_deref(), Some("my_game"));
+        assert_eq!(game_slug(Some("half-life 2.exe")).as_deref(), Some("half-life_2"));
+        assert_eq!(game_slug(Some("a\\b/c*.exe")).as_deref(), Some("a_b_c"));
+        assert_eq!(game_slug(Some(".exe")), None);
+        assert_eq!(game_slug(None), None);
+        let long = game_slug(Some("abcdefghijklmnopqrstuvwxyz0123456789.exe")).unwrap();
+        assert!(long.len() <= 32);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Self test / benchmark session
+// ---------------------------------------------------------------------------
+
+fn process_stats() -> (f64, f64) {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    unsafe {
+        let mut cpu_seconds = 0.0f64;
+        let proc = GetCurrentProcess();
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        if GetProcessTimes(proc, &mut creation, &mut exit, &mut kernel, &mut user).is_ok() {
+            let to_u64 = |ft: &FILETIME| ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64;
+            cpu_seconds = (to_u64(&kernel) + to_u64(&user)) as f64 / 1e7;
+        }
+        let mut counters = PROCESS_MEMORY_COUNTERS::default();
+        counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        let _ = K32GetProcessMemoryInfo(proc, &mut counters, counters.cb);
+        let peak_mb = counters.PeakWorkingSetSize as f64 / 1_048_576.0;
+        (cpu_seconds, peak_mb)
+    }
+}
+
+/// Runs a capture session for `seconds` without the tray UI and saves one
+/// clip to `out_mp4`. Returns text report lines (also useful for benchmarks).
+pub fn run_selftest(seconds: f64, out_mp4: &Path) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut cfg = Config {
+        buffer_secs: 120,
+        fps: 60,
+        loopback_audio: true,
+        microphone: false,
+        auto_detect_games: false,
+        ..Config::default()
+    };
+    cfg.normalize();
+    let (cpu0, _) = process_stats();
+    let wall = Instant::now();
+    let mut session = match CaptureSession::start(&cfg, None, None) {
+        Ok(s) => Some(s),
+        Err(SessionError::NoHardware(msg)) => {
+            lines.push(format!("ERROR: {msg}"));
+            return lines;
+        }
+        Err(SessionError::Start(msg)) => {
+            lines.push(format!("ERROR: {msg}"));
+            return lines;
+        }
+    };
+    if let Some(s) = &session {
+        lines.push(format!("adapter: {}", s.adapter_name()));
+        lines.push(format!("output: {}", s.output_name()));
+        let vm0 = s.video_meta();
+        lines.push(format!(
+            "video: {} {}x{} @ {} fps, encoder: {}",
+            vm0.codec.label(),
+            vm0.width,
+            vm0.height,
+            vm0.fps,
+            s.encoder_name()
+        ));
+    }
+    let mut interruptions: Vec<String> = Vec::new();
+    let mut frames_done: i64 = 0;
+    while wall.elapsed().as_secs_f64() < seconds {
+        let Some(s) = session.as_mut() else {
+            break;
+        };
+        match s.tick() {
+            Ok(()) => {}
+            Err(TickError::Restart(reason)) => {
+                interruptions.push(format!("session restarted: {reason}"));
+                let frames_before = s.frames();
+                frames_done += frames_before;
+                lines.push(format!("restart after {frames_before} frames: {reason}"));
+                session = None;
+                match CaptureSession::start(&cfg, None, None) {
+                    Ok(ns) => session = Some(ns),
+                    Err(e) => {
+                        interruptions.push(format!("restart failed: {e:?}"));
+                        break;
+                    }
+                }
+            }
+            Err(TickError::Interrupted(reason)) => {
+                interruptions.push(format!("interrupted: {reason}"));
+                break;
+            }
+        }
+    }
+    let elapsed = wall.elapsed().as_secs_f64();
+    let (cpu1, peak_mb) = process_stats();
+    let Some(session) = session.as_ref() else {
+        lines.push(format!("ERROR: no capture session ({})", interruptions.join("; ")));
+        return lines;
+    };
+    let frames = frames_done + session.frames();
+    let encoder_frames = frames;
+    let vm = session.video_meta();
+    let metas = session.audio_metas();
+    let snapshot = session
+        .ring()
+        .lock()
+        .map(|rb| rb.snapshot())
+        .unwrap_or(None);
+    let mut saved_bytes = 0u64;
+    let mut saved_ms = 0u64;
+    let mut ring_bytes = 0usize;
+    let mut gops = 0usize;
+    if let Ok(rb) = session.ring().lock() {
+        ring_bytes = rb.total_bytes();
+        gops = rb.gop_count();
+    }
+    match &snapshot {
+        Some(snap) => {
+            lines.push(format!(
+                "buffered clip: {:.2} s, {} video frames, {} GOPs, {} audio frames (track0={}, track1={}), {:.2} MiB compressed",
+                snap.duration_secs(),
+                snap.video.len(),
+                gops,
+                snap.audio.iter().map(|a| a.len()).sum::<usize>(),
+                snap.audio[0].len(),
+                snap.audio[1].len(),
+                snap.total_bytes() as f64 / 1_048_576.0
+            ));
+            match mux_snapshot(out_mp4, snap, vm, &metas) {
+                Ok(summary) => {
+                    saved_bytes = summary.bytes;
+                    saved_ms = summary.movie_duration_ms;
+                    lines.push(format!(
+                        "saved: {} ({} bytes, {} ms, {} video samples, {} audio samples)",
+                        out_mp4.display(),
+                        summary.bytes,
+                        summary.movie_duration_ms,
+                        summary.video_samples,
+                        summary.audio_samples
+                    ));
+                }
+                Err(e) => lines.push(format!("ERROR saving clip: {e}")),
+            }
+        }
+        None => lines.push("ERROR: ring buffer is empty (no key frame captured)".into()),
+    }
+    for (t, m) in metas.tracks.iter().enumerate() {
+        if let Some(m) = m {
+            lines.push(format!(
+                "audio track {t}: {} Hz, {} ch, {:?}, asc {} bytes, device {}",
+                m.format.sample_rate,
+                m.format.channels,
+                m.format.kind,
+                m.asc.len(),
+                if m.device.is_empty() { "<unknown>" } else { m.device.as_str() }
+            ));
+        }
+    }
+    let cpu = (cpu1 - cpu0).max(0.0);
+    let cpu_one_core = if elapsed > 0.0 { cpu / elapsed * 100.0 } else { 0.0 };
+    lines.push(format!("frames submitted to encoder: {encoder_frames}"));
+    lines.push(format!("wall time: {elapsed:.2} s, achieved: {:.2} fps", frames as f64 / elapsed.max(0.001)));
+    lines.push(format!(
+        "CPU time: {cpu:.3} s ({cpu_one_core:.2}% of one core; divide by logical cores for Task Manager style %)"
+    ));
+    lines.push(format!("peak working set: {peak_mb:.1} MiB (ring: {:.1} MiB)", ring_bytes as f64 / 1_048_576.0));
+    lines.push(format!("mp4: {saved_bytes} bytes, {saved_ms} ms"));
+    for i in &interruptions {
+        lines.push(format!("note: {i}"));
+    }
+    lines
+}

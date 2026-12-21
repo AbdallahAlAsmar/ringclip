@@ -1,0 +1,24 @@
+[package]
+name = "ringclip-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "ringclip"
+path = "src/main.rs"
+
+[dependencies]
+ringclip-core.workspace = true
+ringclip-capture.workspace = true
+ringclip-encoder.workspace = true
+ringclip-audio.workspace = true
+ringclip-muxer.workspace = true
+ringclip-detector.workspace = true
+ringclip-ui.workspace = true
+windows.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

@@ -1,0 +1,28 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test
+        run: cargo test
+      - name: Build
+        env:
+          # Baked into the exe so auto-update points at this repository.
+          RINGCLIP_UPDATE_REPO: ${{ github.repository }}
+        run: cargo build --release
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: target/release/ringclip.exe
+          generate_release_notes: true

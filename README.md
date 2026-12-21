@@ -1,0 +1,149 @@
+<div align="center">
+
+# ringclip
+
+**Lightweight game clipping for Windows 10 and 11.**
+
+Press one hotkey to save the last 30 seconds to 5 minutes of gameplay as an `.mp4` file.
+
+[![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6.svg)](#requirements)
+[![Rust](https://img.shields.io/badge/built%20with-Rust-orange.svg)](https://www.rust-lang.org)
+
+</div>
+
+![ringclip settings window](docs/settings.png)
+
+## Features
+
+- **Replay buffer in RAM:** keep the last 30 seconds, 60 seconds, 90 seconds, 2 minutes, 3 minutes or 5 minutes ready at all times.
+- **One hotkey:** press `Alt+X` (or your own hotkey) to save the buffer as an `.mp4` file in your Videos folder.
+- **Hardware video encoding:** H.264 or HEVC on your GPU (NVIDIA NVENC, Intel Quick Sync or AMD AMF). ringclip never falls back to CPU encoding.
+- **Automatic game detection:** starts and stops the buffer when a game is in the foreground. Includes a game allowlist and a blocklist.
+- **Desktop capture:** optional mode that keeps the buffer running at all times, with or without a game.
+- **Audio:** system sound or game-only sound, plus an optional microphone on a separate track.
+- **Lightweight:** one small `.exe` file, no installer, plain Win32 tray app, low CPU and GPU use.
+- **Auto-update:** checks GitHub Releases on startup and installs a newer version.
+
+## Requirements
+
+- Windows 10 or Windows 11 (64-bit)
+- A GPU with a hardware H.264 encoder: NVIDIA NVENC, Intel Quick Sync or AMD AMF. HEVC needs GPU support too.
+- No external tools. ringclip uses DXGI and Media Foundation directly.
+
+## Download
+
+1. Open the [Releases](../../releases/latest) page.
+2. Download `ringclip.exe`.
+3. Run `ringclip.exe`. It starts in the system tray. No installer is needed.
+
+> [!NOTE]
+> The `.exe` is not code-signed yet. Windows SmartScreen may ask for confirmation the first time. Choose **More info** then **Run anyway**.
+
+## Usage
+
+- Press **Alt+X** to save the last part of the replay buffer as `ringclip_<app>_<date>_<time>.mp4`.
+- Left-click the tray icon to open settings. Right-click to open the tray menu: **Save clip now**, **Open clips folder**, **Play last clip**, **Settings...**, **Check for updates...**, **Exit**.
+- In settings you can change the hotkey, replay buffer length, output folder, microphone, audio mode, app lists, desktop capture and start with Windows.
+- The **Add app...** buttons show a list of open apps. You pick apps from the list, so no typing of `.exe` names is needed.
+
+### Capture modes
+
+- **Game capture (default):** the buffer runs while a game is in the foreground. A fullscreen game starts it automatically, or an app in the game allowlist starts it in a window.
+- **Desktop capture:** tick **Capture the desktop at all times (no game needed)** in settings. The buffer then runs from startup and keeps running when you switch apps.
+
+## Automatic updates
+
+When you publish a new [Release](../../releases/latest), ringclip downloads `ringclip.exe` from that release, replaces itself and restarts.
+
+- Releases built by the GitHub workflow point to the repository that built them. No setting is needed.
+- For local builds, set `"update_repo": "owner/ringclip"` in `config.json`, or build with the `RINGCLIP_UPDATE_REPO` environment variable.
+- Use **Check for updates...** in the tray menu to check at any time.
+- With no repository set, updates are off and ringclip makes no network request.
+
+## Configuration
+
+Settings are saved in `%APPDATA%\ringclip\config.json`. Logs are in `%LOCALAPPDATA%\ringclip\logs\ringclip.log`.
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `hotkey` | `Alt+X` | Global hotkey that saves a clip. |
+| `buffer_secs` | `60` | Replay buffer length: 30, 60, 90, 120, 180 or 300. |
+| `output_dir` | Videos folder | Folder for saved clips. |
+| `codec` | `h264` | `h264` or `hevc`. |
+| `fps` | `60` | Capture frame rate: 30 or 60. |
+| `bitrate_kbps` | `0` | Video bitrate in kbit/s. `0` selects an automatic value. |
+| `loopback_audio` | `true` | Record system audio. |
+| `audio_mode` | `all` | `all`, `game_only` or `exclude`. |
+| `audio_exclude` | `[]` | Apps left out of system audio in `exclude` mode. |
+| `microphone` | `false` | Record the microphone on a separate track. |
+| `allowlist` / `blocklist` | `[]` | Apps that start or never start the buffer. |
+| `memory_cap_mb` | `384` | Memory cap for the replay buffer in MiB. Grows with the buffer length. |
+| `capture_desktop` | `false` | Keep the buffer running at all times. |
+| `update_repo` | `""` | GitHub repository for updates, for example `owner/ringclip`. |
+
+## Build from source
+
+You need Rust 1.85 or newer with the MSVC toolchain.
+
+```powershell
+git clone https://github.com/YOUR-NAME/ringclip.git
+cd ringclip
+cargo build --release
+```
+
+The program is `target/release/ringclip.exe`. Run the tests with:
+
+```powershell
+cargo test
+```
+
+### Publish a release
+
+1. Push the repository to GitHub.
+2. Change the version in `Cargo.toml` when needed.
+3. Create and push a version tag:
+
+```powershell
+git tag v0.2.0
+git push origin v0.2.0
+```
+
+The **Release** workflow tests, builds and publishes `ringclip.exe` to GitHub Releases. That file is also what the auto-update downloads.
+
+## Command line
+
+```text
+ringclip                              start in the system tray
+ringclip --diagnose [file]            write encoder, capture and audio diagnostics
+ringclip --selftest <secs> <out.mp4>  capture, buffer and save a test clip
+ringclip --help [file]                write this help
+```
+
+## Troubleshooting
+
+- **"No hardware video encoder":** your GPU has no supported encoder for the selected codec. Try H.264 instead of HEVC. ringclip never falls back to CPU encoding.
+- **No clip saved when you press the hotkey:** the replay buffer is not running. Start a game, add the app to the game allowlist, or turn on desktop capture.
+- **Hybrid laptops:** if the display GPU has no encoder, ringclip copies frames to the other GPU (for example Intel Quick Sync) and encodes there.
+- **Need help?** Run `ringclip --diagnose ringclip-diagnose.txt` and attach `ringclip-diagnose.txt` and `ringclip.log` to an issue.
+
+## Project structure
+
+| Crate | Role |
+| --- | --- |
+| `crates/app` | Tray binary, replay engine and GitHub updater. |
+| `crates/capture` | DXGI Desktop Duplication capture. |
+| `crates/encoder` | Hardware video encoding, BGRA to NV12 conversion, cross-GPU frame copy. |
+| `crates/audio` | WASAPI loopback and microphone capture, AAC encoding. |
+| `crates/muxer` | MP4 writer. |
+| `crates/detector` | Foreground game detection. |
+| `crates/ui` | Win32 tray icon, menu and settings window. |
+| `crates/core` | Config, ring buffer, clock, hotkeys and autostart. |
+
+## Contributing
+
+Issues and pull requests are welcome. Keep changes small and focused. Run `cargo test` before you open a pull request.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
