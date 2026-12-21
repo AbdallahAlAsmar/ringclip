@@ -20,7 +20,6 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 fn main() {
-    enable_high_resolution_timers();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(String::as_str) {
         Some("--diagnose") => {
@@ -44,25 +43,6 @@ fn main() {
         }
     };
     std::process::exit(code);
-}
-
-/// Raises the system timer resolution to 1 ms so frame pacing and short
-/// waits are accurate without busy looping. `winmm.dll` is loaded dynamically
-/// so the binary has no import-library dependency on it.
-fn enable_high_resolution_timers() {
-    use windows::Win32::System::LibraryLoader::{
-        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
-    };
-    use windows::core::{s, w};
-    unsafe {
-        if let Ok(winmm) = LoadLibraryExW(w!("winmm.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) {
-            if let Some(proc) = GetProcAddress(winmm, s!("timeBeginPeriod")) {
-                let time_begin_period: unsafe extern "system" fn(u32) -> u32 =
-                    std::mem::transmute(proc);
-                let _ = time_begin_period(1);
-            }
-        }
-    }
 }
 
 fn init_logging() {

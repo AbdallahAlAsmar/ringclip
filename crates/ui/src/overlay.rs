@@ -71,6 +71,7 @@ struct ToastState {
     hold_secs: f32,
     alpha: u8,
     visible: bool,
+    in_hold: bool,
 }
 
 thread_local! {
@@ -118,6 +119,7 @@ pub(crate) fn show_toast(kind: NoticeKind, title: &str, body: &str) {
         // Skip fade-in flicker when replacing an already visible toast.
         state.alpha = if was_visible { TARGET_ALPHA as u8 } else { 12 };
         state.visible = true;
+        state.in_hold = false;
         unsafe {
             let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, CORNER_RADIUS, CORNER_RADIUS);
             let _ = SetWindowRgn(state.hwnd, Some(rgn), true);
@@ -196,6 +198,7 @@ fn create_overlay() -> Option<ToastState> {
             hold_secs: 2.8,
             alpha: 0,
             visible: false,
+            in_hold: false,
         })
     }
 }
@@ -436,8 +439,20 @@ fn animation_step(hwnd: HWND) {
         let factor = if t < FADE_IN_SECS {
             (t / FADE_IN_SECS).clamp(0.0, 1.0)
         } else if t < fade_out_start {
+            // Switch to a single wake-up for the remaining hold period (0 CPU while static).
+            state.in_hold = true;
+            let hold_ms = ((fade_out_start - t) * 1000.0).ceil().max(16.0) as u32;
+            unsafe {
+                let _ = SetTimer(Some(hwnd), TIMER_ANIM, hold_ms, None);
+            }
             1.0
         } else {
+            if state.in_hold {
+                state.in_hold = false;
+                unsafe {
+                    let _ = SetTimer(Some(hwnd), TIMER_ANIM, ANIM_INTERVAL_MS, None);
+                }
+            }
             (1.0 - (t - fade_out_start) / FADE_OUT_SECS).clamp(0.0, 1.0)
         };
         let alpha = (TARGET_ALPHA * factor).round().clamp(0.0, 255.0) as u8;

@@ -103,6 +103,8 @@ pub struct HardwareVideoEncoder {
     fps: u32,
     frame_duration_100ns: i64,
     out: OutputStreamInfo,
+    /// Reused caller-allocated output sample when `!out.provides_samples`.
+    reusable_out_sample: Option<IMFSample>,
     /// Latest sequence header (SPS/PPS in Annex-B) reported by the output type.
     headers: Vec<u8>,
     need_input: u32,
@@ -359,6 +361,7 @@ impl HardwareVideoEncoder {
                     size: out_size,
                     alignment: info.cbAlignment,
                 },
+                reusable_out_sample: None,
                 headers,
                 need_input: 0,
                 have_output: 0,
@@ -492,27 +495,36 @@ impl HardwareVideoEncoder {
         self.frames_submitted += 1;
         self.pending_pts.push_back(pts_100ns);
 
-        // Harvest outputs that are ready right away, but do not block for the
-        // full encoder latency: an access unit that is not ready yet is picked
-        // up at the start of the next submit, so the capture cadence does not
-        // depend on the hardware pipeline depth.
-        let harvest_deadline = Instant::now() + Duration::from_micros(800);
-        loop {
-            if self.events.is_some() {
-                self.poll_events()?;
-            }
-            if self.have_output > 0 || self.events.is_none() {
-                self.drain_outputs(&mut frames)?;
-            }
-            if !frames.is_empty() || self.events.is_none() || Instant::now() >= harvest_deadline {
-                break;
-            }
-            match &self.timer {
-                Some(t) => t.sleep_100ns(250),
-                None => std::thread::sleep(Duration::from_micros(150)),
-            }
+        // Harvest any outputs already ready without spin-waiting: frames still
+        // in flight in the hardware pipeline are collected on the next submit.
+        if self.events.is_some() {
+            self.poll_events()?;
+        }
+        if self.have_output > 0 || self.events.is_none() {
+            self.drain_outputs(&mut frames)?;
         }
         Ok(frames)
+    }
+
+    fn take_output_sample(&mut self) -> Result<IMFSample, EncodeError> {
+        if let Some(sample) = self.reusable_out_sample.take() {
+            unsafe {
+                if sample.GetBufferCount().unwrap_or(0) == 1 {
+                    if let Ok(buf) = sample.GetBufferByIndex(0) {
+                        if buf.GetMaxLength().unwrap_or(0) >= self.out.size
+                            && buf.SetCurrentLength(0).is_ok()
+                        {
+                            return Ok(sample);
+                        }
+                    }
+                }
+            }
+        }
+        unsafe {
+            make_output_sample(self.out.size, self.out.alignment).map_err(|e| {
+                EncodeError::Encoder(format!("output sample allocation: {}", fmt_err(&e)))
+            })
+        }
     }
 
     /// Drains all currently available output samples. Returns how many frames
@@ -529,11 +541,7 @@ impl HardwareVideoEncoder {
             let provided = if self.out.provides_samples {
                 None
             } else {
-                Some(unsafe {
-                    make_output_sample(self.out.size, self.out.alignment).map_err(|e| {
-                        EncodeError::Encoder(format!("output sample allocation: {}", fmt_err(&e)))
-                    })?
-                })
+                Some(self.take_output_sample()?)
             };
             let mut data_buffer = [MFT_OUTPUT_DATA_BUFFER {
                 dwStreamID: 0,
@@ -555,7 +563,11 @@ impl HardwareVideoEncoder {
                     let Some(sample) = sample else {
                         continue;
                     };
-                    let frame = self.read_output(&sample)?;
+                    let read_res = self.read_output(&sample);
+                    if !self.out.provides_samples {
+                        self.reusable_out_sample = Some(sample);
+                    }
+                    let frame = read_res?;
                     frames.push(frame);
                     produced += 1;
                     if self.events.is_none() {
@@ -568,8 +580,14 @@ impl HardwareVideoEncoder {
                         break;
                     }
                 }
-                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
+                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
+                    if !self.out.provides_samples {
+                        self.reusable_out_sample = sample;
+                    }
+                    break;
+                }
                 Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                    self.reusable_out_sample = None;
                     self.stream_changes += 1;
                     if self.stream_changes > 8 {
                         return Err(EncodeError::Encoder(
@@ -587,6 +605,23 @@ impl HardwareVideoEncoder {
                         self.transform.SetOutputType(0, &ty, 0).map_err(|e| {
                             EncodeError::Encoder(format!("SetOutputType(renegotiate): {}", fmt_err(&e)))
                         })?;
+                        if let Ok(info) = self.transform.GetOutputStreamInfo(0) {
+                            let provides_samples = info.dwFlags
+                                & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0
+                                    | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0)
+                                    as u32
+                                != 0;
+                            let size = if info.cbSize > 0 {
+                                info.cbSize
+                            } else {
+                                (self.width * self.height * 3 / 2).max(1 << 20)
+                            };
+                            self.out = OutputStreamInfo {
+                                provides_samples,
+                                size,
+                                alignment: info.cbAlignment,
+                            };
+                        }
                         self.headers = sequence_header(&self.transform);
                     }
                     continue;
@@ -658,8 +693,8 @@ impl HardwareVideoEncoder {
                         ));
                     }
                     match &self.timer {
-                        Some(t) => t.sleep_100ns(200),
-                        None => std::thread::sleep(Duration::from_micros(200)),
+                        Some(t) => t.sleep_100ns(10_000),
+                        None => std::thread::sleep(Duration::from_millis(1)),
                     }
                 }
                 Err(e) => {

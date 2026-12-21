@@ -22,10 +22,52 @@ use ringclip_muxer::{AudioTrack, VideoTrack};
 use ringclip_ui::{NoticeKind, Notifier};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+
+type TimePeriodFn = unsafe extern "system" fn(u32) -> u32;
+
+/// Raises Windows timer resolution to 1 ms only while a capture session is
+/// active so the idle tray app leaves the OS scheduler at its default tick.
+struct HighResTimerGuard(TimePeriodFn);
+
+impl HighResTimerGuard {
+    fn acquire() -> Option<Self> {
+        static FNS: OnceLock<Option<(TimePeriodFn, TimePeriodFn)>> = OnceLock::new();
+        let (begin, end) = (*FNS.get_or_init(|| {
+            use windows::Win32::System::LibraryLoader::{
+                GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+            };
+            use windows::core::{s, w};
+            unsafe {
+                let winmm =
+                    LoadLibraryExW(w!("winmm.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+                let begin = GetProcAddress(winmm, s!("timeBeginPeriod"))?;
+                let end = GetProcAddress(winmm, s!("timeEndPeriod"))?;
+                Some((
+                    std::mem::transmute::<unsafe extern "system" fn() -> isize, TimePeriodFn>(begin),
+                    std::mem::transmute::<unsafe extern "system" fn() -> isize, TimePeriodFn>(end),
+                ))
+            }
+        }))?;
+        if unsafe { begin(1) } == 0 {
+            Some(Self(end))
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = (self.0)(1);
+        }
+    }
+}
 
 /// Commands processed by the engine thread.
 pub enum EngineCommand {
@@ -133,6 +175,10 @@ pub struct CaptureSession {
     video: VideoMeta,
     /// Sub-millisecond frame pacing without busy waiting.
     timer: Option<PrecisionTimer>,
+    /// Holds `timeBeginPeriod(1)` only while actively capturing.
+    _high_res_timer: Option<HighResTimerGuard>,
+    /// Last converted NV12 target texture, reused on `Grab::NoChange`.
+    last_nv12: Option<ID3D11Texture2D>,
 }
 
 impl CaptureSession {
@@ -333,6 +379,8 @@ impl CaptureSession {
             gop_frames,
             video,
             timer: PrecisionTimer::new(),
+            _high_res_timer: HighResTimerGuard::acquire(),
+            last_nv12: None,
         })
     }
 
@@ -388,16 +436,19 @@ impl CaptureSession {
     /// Blocks for at most one frame interval (33 ms at 30 fps).
     pub fn tick(&mut self) -> Result<(), TickError> {
         // 1. Grab the newest desktop frame (GPU -> GPU copy).
-        match self.capture.grab() {
-            Ok(Grab::NewFrame) | Ok(Grab::NoChange) => {}
+        let new_frame = match self.capture.grab() {
+            Ok(Grab::NewFrame) => true,
+            Ok(Grab::NoChange) => false,
             Err(CaptureError::AccessLost(msg)) => {
                 tracing::warn!(error = %msg, "duplication lost; trying to rebuild");
                 self.capture
                     .rebuild_duplication()
                     .map_err(|e| TickError::Interrupted(format!("desktop duplication lost ({e})")))?;
+                self.last_nv12 = None;
+                true
             }
             Err(e) => return Err(TickError::Interrupted(e.to_string())),
-        }
+        };
         let (vw, vh) = self.capture.video_size();
         if (vw, vh) != (self.video.width, self.video.height) {
             return Err(TickError::Restart(format!(
@@ -422,8 +473,7 @@ impl CaptureSession {
                 break;
             }
             match &self.timer {
-                // Wait until slightly before the slot, then re-check.
-                Some(t) => t.sleep_100ns(remaining_100ns - 200),
+                Some(t) => t.sleep_100ns(remaining_100ns),
                 None => std::thread::sleep(Duration::from_micros(
                     ((remaining_100ns - 2_000) / 10).clamp(100, 4_000) as u64,
                 )),
@@ -446,22 +496,31 @@ impl CaptureSession {
         let Some(frame_tex) = self.capture.latest_frame() else {
             return Ok(());
         };
-        let nv12 = match &self.bridge {
-            Some(bridge) => {
-                bridge.publish(frame_tex).map_err(|e| {
-                    TickError::Interrupted(format!("GPU frame handoff failed: {e}"))
-                })?;
-                bridge.acquire_encode().map_err(|e| {
-                    TickError::Interrupted(format!("GPU frame handoff failed: {e}"))
-                })?;
-                let converted = self.converter.convert(bridge.encode_texture());
-                bridge.release_encode();
-                converted.map_err(|e| TickError::Interrupted(e.to_string()))?
+        let nv12 = match (&self.last_nv12, new_frame) {
+            // Skip redundant cross-adapter copy and BGRA -> NV12 conversion when
+            // the desktop surface did not change since the previous frame.
+            (Some(cached), false) => cached.clone(),
+            _ => {
+                let converted = match &self.bridge {
+                    Some(bridge) => {
+                        bridge.publish(frame_tex).map_err(|e| {
+                            TickError::Interrupted(format!("GPU frame handoff failed: {e}"))
+                        })?;
+                        bridge.acquire_encode().map_err(|e| {
+                            TickError::Interrupted(format!("GPU frame handoff failed: {e}"))
+                        })?;
+                        let converted = self.converter.convert(bridge.encode_texture());
+                        bridge.release_encode();
+                        converted.map_err(|e| TickError::Interrupted(e.to_string()))?
+                    }
+                    None => self
+                        .converter
+                        .convert(frame_tex)
+                        .map_err(|e| TickError::Interrupted(e.to_string()))?,
+                };
+                self.last_nv12 = Some(converted.clone());
+                converted
             }
-            None => self
-                .converter
-                .convert(frame_tex)
-                .map_err(|e| TickError::Interrupted(e.to_string()))?,
         };
 
         // 4. Encode: first frame and every GOP boundary are forced key frames,
@@ -713,7 +772,7 @@ fn spawn_audio_thread(
                         break;
                     }
                 }
-                std::thread::sleep(Duration::from_millis(8));
+                std::thread::sleep(Duration::from_millis(20));
             }
             capture.stop();
             tracing::info!(track, frames_out = encoder.frames_out(), "audio capture stopped");
@@ -788,17 +847,31 @@ fn spawn_mix_input_thread(
                 "audio capture started"
             );
             let mut chunks: Vec<PcmChunk> = Vec::new();
+            let mut converted: Vec<(i64, Vec<[f32; 2]>)> = Vec::new();
             let mut frames_in: u64 = 0;
             while !stop.load(Ordering::Relaxed) {
                 chunks.clear();
                 match capture.drain(&mut chunks) {
                     Ok(()) => {
                         if !chunks.is_empty() {
-                            if let Ok(mut m) = mixer.lock() {
-                                for chunk in chunks.drain(..) {
-                                    let pts = clock.delta_100ns(epoch_qpc, chunk.qpc_ticks).max(0);
-                                    frames_in += chunk.frames as u64;
-                                    m.push_pcm(mix_source, format, &chunk.data, chunk.frames, pts);
+                            converted.clear();
+                            for chunk in chunks.drain(..) {
+                                let pts = clock.delta_100ns(epoch_qpc, chunk.qpc_ticks).max(0);
+                                frames_in += chunk.frames as u64;
+                                let frames = ringclip_audio::to_stereo_f32_48k(
+                                    format,
+                                    &chunk.data,
+                                    chunk.frames,
+                                );
+                                if !frames.is_empty() {
+                                    converted.push((pts, frames));
+                                }
+                            }
+                            if !converted.is_empty() {
+                                if let Ok(mut m) = mixer.lock() {
+                                    for (pts, frames) in converted.drain(..) {
+                                        m.push_stereo_frames(mix_source, frames, pts);
+                                    }
                                 }
                             }
                         }
@@ -808,7 +881,7 @@ fn spawn_mix_input_thread(
                         break;
                     }
                 }
-                std::thread::sleep(Duration::from_millis(8));
+                std::thread::sleep(Duration::from_millis(20));
             }
             capture.stop();
             tracing::info!(track, mix = true, frames_in, "audio capture stopped");
@@ -880,7 +953,7 @@ fn spawn_mixer_thread(
             };
             while !stop.load(Ordering::Relaxed) {
                 emit(false);
-                std::thread::sleep(Duration::from_millis(10));
+                std::thread::sleep(Duration::from_millis(20));
             }
             emit(true);
             tracing::info!(frames_out = encoder.frames_out(), "mixed audio encoder stopped");
@@ -1175,12 +1248,7 @@ impl Engine {
         if self.config.capture_desktop {
             self.drive_session();
         }
-        loop {
-            let cmd = match self.rx.recv_timeout(Duration::from_millis(500)) {
-                Ok(c) => c,
-                Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => break,
-            };
+        while let Ok(cmd) = self.rx.recv() {
             match cmd {
                 EngineCommand::Shutdown => break,
                 EngineCommand::Flush => self.notifier.notify(

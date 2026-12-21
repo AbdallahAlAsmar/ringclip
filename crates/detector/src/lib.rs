@@ -11,7 +11,6 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
@@ -21,9 +20,10 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EVENT_SYSTEM_FOREGROUND, GetForegroundWindow, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, MSG, PM_REMOVE, PeekMessageW,
-    PostThreadMessageW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    EVENT_SYSTEM_FOREGROUND, GetForegroundWindow, GetMessageW, GetWindowRect, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, KillTimer, MSG, PM_REMOVE, PeekMessageW,
+    PostThreadMessageW, SetTimer, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_QUIT,
+    WM_TIMER,
 };
 use windows::core::PWSTR;
 
@@ -220,6 +220,12 @@ impl GameMonitor {
     /// Stops the monitor thread and waits for it.
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        let tid = HOOK_THREAD_ID.load(Ordering::SeqCst);
+        if tid != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+        }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -243,13 +249,17 @@ fn monitor_thread(
             windows::Win32::System::Com::COINIT_MULTITHREADED,
         );
     }
-    let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
-    HOOK_THREAD_ID.store(tid, Ordering::SeqCst);
-
-    // Create the thread message queue before installing the hook.
+    // Create the thread message queue before publishing HOOK_THREAD_ID so
+    // `GameMonitor::stop()` never races `PostThreadMessageW(WM_QUIT)`.
     let mut msg = MSG::default();
     unsafe {
         let _ = PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE);
+    }
+    let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+    HOOK_THREAD_ID.store(tid, Ordering::SeqCst);
+    if stop.load(Ordering::SeqCst) {
+        HOOK_THREAD_ID.store(0, Ordering::SeqCst);
+        return;
     }
 
     let hook = unsafe {
@@ -271,55 +281,55 @@ fn monitor_thread(
     }
 
     let mut current: Option<GameMatch> = None;
-    let mut last_check = Instant::now() - Duration::from_secs(10);
-    let mut dirty = true;
+    let evaluate_now = |current: &mut Option<GameMatch>| {
+        let fg = foreground_info();
+        let rules_now = rules.read().map(|r| r.clone()).unwrap_or_default();
+        let decision = fg.as_ref().and_then(|info| evaluate(&rules_now, info));
+        match (&*current, decision) {
+            (None, Some(m)) => {
+                tracing::info!(exe = %m.exe, title = %m.title, ?m.reason, "game detected");
+                let _ = events.send(DetectorEvent::Started(m.clone()));
+                *current = Some(m);
+            }
+            (Some(old), Some(new)) => {
+                if old.exe != new.exe || old.pid != new.pid || old.title != new.title {
+                    tracing::info!(exe = %new.exe, title = %new.title, ?new.reason, "game changed");
+                    let _ = events.send(DetectorEvent::Started(new.clone()));
+                    *current = Some(new);
+                }
+            }
+            (Some(old), None) => {
+                let _ = events.send(DetectorEvent::Stopped {
+                    exe: old.exe.clone(),
+                    pid: old.pid,
+                });
+                tracing::info!(exe = %old.exe, "game left the foreground");
+                *current = None;
+            }
+            (None, None) => {}
+        }
+    };
 
+    // Initial check before blocking on GetMessageW.
+    if !stop.load(Ordering::SeqCst) {
+        evaluate_now(&mut current);
+    }
+    // Wake every 400 ms only as a fallback for fullscreen changes without a
+    // foreground switch; `SetWinEventHook` wakes `GetMessageW` immediately.
+    let timer_id = unsafe { SetTimer(None, 0, 400, None) };
     while !stop.load(Ordering::SeqCst) {
-        // Drain posted messages; any foreground hook message marks dirty.
-        let mut got_msg = false;
-        loop {
-            let mut m = MSG::default();
-            let has = unsafe { PeekMessageW(&mut m, None, 0, 0, PM_REMOVE) }.as_bool();
-            if !has {
-                break;
-            }
-            got_msg = true;
-            if m.message == WM_APP_FOREGROUND {
-                dirty = true;
-            }
+        let mut m = MSG::default();
+        let res = unsafe { GetMessageW(&mut m, None, 0, 0) };
+        if !res.as_bool() || m.message == WM_QUIT {
+            break;
         }
-        if dirty || last_check.elapsed() >= Duration::from_millis(400) {
-            dirty = false;
-            last_check = Instant::now();
-            let fg = foreground_info();
-            let rules_now = rules.read().map(|r| r.clone()).unwrap_or_default();
-            let decision = fg.as_ref().and_then(|info| evaluate(&rules_now, info));
-            match (&current, decision) {
-                (None, Some(m)) => {
-                    tracing::info!(exe = %m.exe, title = %m.title, ?m.reason, "game detected");
-                    let _ = events.send(DetectorEvent::Started(m.clone()));
-                    current = Some(m);
-                }
-                (Some(old), Some(new)) => {
-                    if old.exe != new.exe || old.pid != new.pid || old.title != new.title {
-                        tracing::info!(exe = %new.exe, title = %new.title, ?new.reason, "game changed");
-                        let _ = events.send(DetectorEvent::Started(new.clone()));
-                        current = Some(new);
-                    }
-                }
-                (Some(old), None) => {
-                    let _ = events.send(DetectorEvent::Stopped {
-                        exe: old.exe.clone(),
-                        pid: old.pid,
-                    });
-                    tracing::info!(exe = %old.exe, "game left the foreground");
-                    current = None;
-                }
-                (None, None) => {}
-            }
+        if m.message == WM_APP_FOREGROUND || m.message == WM_TIMER {
+            evaluate_now(&mut current);
         }
-        if !got_msg {
-            std::thread::sleep(Duration::from_millis(15));
+    }
+    if timer_id != 0 {
+        unsafe {
+            let _ = KillTimer(None, timer_id);
         }
     }
 

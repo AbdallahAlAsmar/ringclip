@@ -35,59 +35,94 @@ pub fn split_nals_with(data: &[u8], format: NalFormat) -> Vec<&[u8]> {
     }
 }
 
+/// Visits every Annex-B NAL unit (without start codes) with zero allocations.
+/// Stops early when `visit` returns `false`.
+pub fn for_each_annex_b_nal<'a>(data: &'a [u8], mut visit: impl FnMut(&'a [u8]) -> bool) {
+    let len = data.len();
+    let mut i = 0usize;
+    let mut current_start: Option<usize> = None;
+    while i + 2 < len {
+        let b2 = data[i + 2];
+        if b2 > 1 {
+            i += 3;
+            continue;
+        }
+        let sc_len = if data[i] == 0 && data[i + 1] == 0 {
+            if b2 == 1 {
+                3
+            } else if i + 3 < len && data[i + 3] == 1 {
+                4
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        if sc_len != 0 {
+            if let Some(nal_start) = current_start {
+                let mut nal_end = i;
+                while nal_end > nal_start && data[nal_end - 1] == 0 {
+                    nal_end -= 1;
+                }
+                if nal_end > nal_start && !visit(&data[nal_start..nal_end]) {
+                    return;
+                }
+            }
+            current_start = Some(i + sc_len);
+            i += sc_len;
+        } else {
+            i += 1;
+        }
+    }
+    if let Some(nal_start) = current_start {
+        if len > nal_start {
+            let _ = visit(&data[nal_start..len]);
+        }
+    }
+}
+
+/// Visits every 4-byte length-prefixed NAL unit with zero allocations.
+/// Stops early on malformed data or when `visit` returns `false`.
+pub fn for_each_length_prefixed_nal<'a>(data: &'a [u8], mut visit: impl FnMut(&'a [u8]) -> bool) {
+    let mut pos = 0usize;
+    while pos + 4 <= data.len() {
+        let len =
+            u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
+        pos += 4;
+        if len == 0 || pos + len > data.len() {
+            break;
+        }
+        if !visit(&data[pos..pos + len]) {
+            return;
+        }
+        pos += len;
+    }
+}
+
+fn for_each_nal<'a>(data: &'a [u8], visit: impl FnMut(&'a [u8]) -> bool) {
+    match detect_format(data) {
+        NalFormat::AnnexB => for_each_annex_b_nal(data, visit),
+        NalFormat::LengthPrefixed => for_each_length_prefixed_nal(data, visit),
+    }
+}
+
 /// Splits an Annex-B byte stream into NAL units.
 pub fn split_annex_b(data: &[u8]) -> Vec<&[u8]> {
-    let mut starts: Vec<(usize, usize)> = Vec::new(); // (start code offset, nal offset)
-    let mut i = 0usize;
-    while i + 2 < data.len() {
-        if data[i] == 0 && data[i + 1] == 0 {
-            if data[i + 2] == 1 {
-                starts.push((i, i + 3));
-                i += 3;
-                continue;
-            }
-            if i + 3 < data.len() && data[i + 2] == 0 && data[i + 3] == 1 {
-                starts.push((i, i + 4));
-                i += 4;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    let mut out = Vec::with_capacity(starts.len());
-    for (idx, &(_, nal_start)) in starts.iter().enumerate() {
-        let mut nal_end = if idx + 1 < starts.len() {
-            starts[idx + 1].0
-        } else {
-            data.len()
-        };
-        // Trailing zero bytes directly before the next start code belong to it
-        // (trailing_zero_8bits). The payload of the last NAL is kept as-is.
-        if idx + 1 < starts.len() {
-            while nal_end > nal_start && data[nal_end - 1] == 0 {
-                nal_end -= 1;
-            }
-        }
-        if nal_end > nal_start {
-            out.push(&data[nal_start..nal_end]);
-        }
-    }
+    let mut out = Vec::new();
+    for_each_annex_b_nal(data, |nal| {
+        out.push(nal);
+        true
+    });
     out
 }
 
 /// Splits 4-byte length-prefixed NAL units. Stops at the first malformed entry.
 pub fn split_length_prefixed(data: &[u8]) -> Vec<&[u8]> {
     let mut out = Vec::new();
-    let mut pos = 0usize;
-    while pos + 4 <= data.len() {
-        let len = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
-        pos += 4;
-        if len == 0 || pos + len > data.len() {
-            break;
-        }
-        out.push(&data[pos..pos + len]);
-        pos += len;
-    }
+    for_each_length_prefixed_nal(data, |nal| {
+        out.push(nal);
+        true
+    });
     out
 }
 
@@ -119,24 +154,40 @@ pub const HEVC_PPS: u8 = 34;
 /// True when the access unit contains an IDR (or HEVC IRAP) picture, i.e. a
 /// point where decoding can start.
 pub fn is_keyframe(data: &[u8], hevc: bool) -> bool {
-    split_nals(data).iter().any(|nal| {
-        match nal_unit_type(nal, hevc) {
+    let mut found = false;
+    for_each_nal(data, |nal| {
+        let hit = match nal_unit_type(nal, hevc) {
             Some(t) if hevc => matches!(t, 16..=21),
             Some(t) => t == H264_IDR,
             None => false,
+        };
+        if hit {
+            found = true;
+            false
+        } else {
+            true
         }
-    })
+    });
+    found
 }
 
 /// True when the access unit carries parameter sets (SPS/PPS; VPS for HEVC).
 pub fn has_parameter_sets(data: &[u8], hevc: bool) -> bool {
-    let nals = split_nals(data);
-    let has = |want: u8| nals.iter().any(|n| nal_unit_type(n, hevc) == Some(want));
-    if hevc {
-        has(HEVC_VPS) && has(HEVC_SPS) && has(HEVC_PPS)
-    } else {
-        has(H264_SPS) && has(H264_PPS)
-    }
+    let mut has_vps = !hevc;
+    let mut has_sps = false;
+    let mut has_pps = false;
+    for_each_nal(data, |nal| {
+        match nal_unit_type(nal, hevc) {
+            Some(t) if hevc && t == HEVC_VPS => has_vps = true,
+            Some(t) if hevc && t == HEVC_SPS => has_sps = true,
+            Some(t) if hevc && t == HEVC_PPS => has_pps = true,
+            Some(t) if !hevc && t == H264_SPS => has_sps = true,
+            Some(t) if !hevc && t == H264_PPS => has_pps = true,
+            _ => {}
+        }
+        !(has_vps && has_sps && has_pps)
+    });
+    has_vps && has_sps && has_pps
 }
 
 /// Rewrites an access unit as 4-byte length-prefixed NAL units (MP4 sample

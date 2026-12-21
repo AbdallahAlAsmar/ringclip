@@ -43,6 +43,8 @@ pub struct AacEncoder {
     provides_samples: bool,
     out_size: u32,
     out_alignment: u32,
+    /// Reused caller-allocated output sample when `!provides_samples`.
+    reusable_out_sample: Option<IMFSample>,
     base_pts: i64,
     next_input_pts: Option<i64>,
     /// Total forward jump of the output PTS grid caused by capture gaps.
@@ -262,6 +264,7 @@ impl AacEncoder {
                 provides_samples,
                 out_size,
                 out_alignment: info.cbAlignment,
+                reusable_out_sample: None,
                 base_pts: 0,
                 next_input_pts: None,
                 pts_shift: 0,
@@ -379,15 +382,32 @@ impl AacEncoder {
         self.drain(outputs)
     }
 
+    fn take_output_sample(&mut self) -> Result<IMFSample, EncodeError> {
+        if let Some(sample) = self.reusable_out_sample.take() {
+            unsafe {
+                if sample.GetBufferCount().unwrap_or(0) == 1 {
+                    if let Ok(buf) = sample.GetBufferByIndex(0) {
+                        if buf.GetMaxLength().unwrap_or(0) >= self.out_size
+                            && buf.SetCurrentLength(0).is_ok()
+                        {
+                            return Ok(sample);
+                        }
+                    }
+                }
+            }
+        }
+        unsafe {
+            make_output_sample(self.out_size, self.out_alignment)
+                .map_err(|e| audio_err("AAC output sample", e))
+        }
+    }
+
     fn drain(&mut self, outputs: &mut Vec<EncodedSample>) -> Result<(), EncodeError> {
         loop {
             let provided = if self.provides_samples {
                 None
             } else {
-                Some(unsafe {
-                    make_output_sample(self.out_size, self.out_alignment)
-                        .map_err(|e| audio_err("AAC output sample", e))?
-                })
+                Some(self.take_output_sample()?)
             };
             let mut data_buffer = [MFT_OUTPUT_DATA_BUFFER {
                 dwStreamID: 0,
@@ -406,8 +426,12 @@ impl AacEncoder {
                     let Some(sample) = sample else {
                         continue;
                     };
-                    let data = unsafe { sample_bytes(&sample) }
-                        .map_err(|e| audio_err("AAC read output", e))?;
+                    let read_res = unsafe { sample_bytes(&sample) }
+                        .map_err(|e| audio_err("AAC read output", e));
+                    if !self.provides_samples {
+                        self.reusable_out_sample = Some(sample);
+                    }
+                    let data = read_res?;
                     if data.is_empty() {
                         continue;
                     }
@@ -421,7 +445,12 @@ impl AacEncoder {
                     self.frames_out += 1;
                     outputs.push(EncodedSample::new(data, pts, dur, true));
                 }
-                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
+                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
+                    if !self.provides_samples {
+                        self.reusable_out_sample = sample;
+                    }
+                    break;
+                }
                 Err(e) => return Err(audio_err("AAC ProcessOutput", e)),
             }
         }

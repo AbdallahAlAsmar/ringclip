@@ -153,12 +153,29 @@ pub fn frame_to_pts_100ns(frame: i64) -> i64 {
 pub struct PcmMixer {
     sources: [SourceQueue; 2],
     cursor: Option<i64>,
+    /// Reusable mix scratch buffer so `emit_ready` avoids allocating per quantum.
+    acc: Vec<[f32; 2]>,
 }
 
 impl PcmMixer {
     /// Creates an empty mixer.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Queues pre-converted 48 kHz stereo `f32` frames for `source` (lets callers
+    /// run format conversion outside the mixer mutex).
+    pub fn push_stereo_frames(
+        &mut self,
+        source: MixSource,
+        frames: Vec<[f32; 2]>,
+        pts_100ns: i64,
+    ) {
+        if frames.is_empty() {
+            return;
+        }
+        let start_frame = pts_100ns_to_frame(pts_100ns);
+        self.sources[source.index()].push(start_frame, frames);
     }
 
     /// Queues PCM frames for `source`, starting at `pts_100ns` relative to the
@@ -176,11 +193,7 @@ impl PcmMixer {
             return;
         }
         let converted = to_stereo_f32_48k(format, pcm, frames);
-        if converted.is_empty() {
-            return;
-        }
-        let start_frame = pts_100ns_to_frame(pts_100ns);
-        self.sources[source.index()].push(start_frame, converted);
+        self.push_stereo_frames(source, converted, pts_100ns);
     }
 
     /// Emits all mixed blocks that are ready as of `now_pts_100ns`. When
@@ -241,12 +254,13 @@ impl PcmMixer {
             } else {
                 break;
             };
-            let mut acc = vec![[0.0f32; 2]; len as usize];
+            self.acc.clear();
+            self.acc.resize(len as usize, [0.0f32; 2]);
             for q in &mut self.sources {
-                q.mix_into(cur, &mut acc);
+                q.mix_into(cur, &mut self.acc);
             }
-            let mut bytes = Vec::with_capacity(acc.len() * 8);
-            for frame in acc {
+            let mut bytes = Vec::with_capacity(self.acc.len() * 8);
+            for &frame in &self.acc {
                 bytes.extend_from_slice(&soft_clip(frame[0]).to_le_bytes());
                 bytes.extend_from_slice(&soft_clip(frame[1]).to_le_bytes());
             }
