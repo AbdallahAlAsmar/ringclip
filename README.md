@@ -87,7 +87,7 @@ Settings are saved in `%APPDATA%\ringclip\config.json`. Logs are in `%LOCALAPPDA
 You need Rust 1.85 or newer with the MSVC toolchain.
 
 ```powershell
-git clone https://github.com/YOUR-NAME/ringclip.git
+git clone https://github.com/AbdallahAlAsmar/ringclip.git
 cd ringclip
 cargo build --release
 ```
