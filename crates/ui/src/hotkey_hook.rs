@@ -1,14 +1,20 @@
-//! Low-level keyboard hook (`WH_KEYBOARD_LL`) backup for global hotkeys.
+//! Low-level keyboard hook (`WH_KEYBOARD_LL`) and raw-input backup for
+//! global hotkeys.
 //!
 //! Some fullscreen games consume or interfere with `WM_HOTKEY` from
-//! `RegisterHotKey` even when they run at standard privileges. Running a tiny
-//! `WH_KEYBOARD_LL` listener on its own thread keeps hotkeys working without
-//! blocking the game's input (it always calls `CallNextHookEx` immediately) or
-//! stalling on the UI message loop during menus/dialogs.
+//! `RegisterHotKey` even when they run at standard privileges. Two backups
+//! run in addition to `RegisterHotKey`:
 //!
-//! Note: Windows UIPI still blocks both `RegisterHotKey` and `WH_KEYBOARD_LL`
-//! when the foreground game runs at a strictly higher integrity level
-//! (Administrator). That case requires restarting ringclip as administrator.
+//! * a tiny `WH_KEYBOARD_LL` listener on its own thread, and
+//! * a raw-input registration (`RIDEV_INPUTSINK`) on the tray window, which
+//!   receives keyboard events even while a fullscreen game has focus.
+//!
+//! Both report events through the same matcher, so a press is only fired once
+//! per hotkey, and `UiShared::trigger_hotkey` deduplicates across sources.
+//!
+//! Note: Windows UIPI still blocks all three when the foreground game runs at
+//! a strictly higher integrity level (Administrator). That case requires
+//! restarting ringclip as administrator.
 
 use ringclip_core::hotkey::{Hotkey, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
@@ -23,12 +29,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
-/// `WM_APP + 5`: hotkey detected by the low-level keyboard hook.
+/// `WM_APP + 5`: hotkey detected by the low-level keyboard hook or raw input.
+/// `wparam` is 1 for the clip hotkey and 2 for the recording hotkey.
 pub(crate) const WM_APP_HOOK_HOTKEY: u32 = 0x8000 + 5;
 
+/// Number of global hotkeys: slot 0 = save clip, slot 1 = start/stop recording.
+pub(crate) const HOTKEY_SLOTS: usize = 2;
+
 static TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
-static ACTIVE_HOTKEY: AtomicU64 = AtomicU64::new(0);
-static MAIN_KEY_DOWN: AtomicBool = AtomicBool::new(false);
+static ACTIVE_HOTKEYS: [AtomicU64; HOTKEY_SLOTS] = [AtomicU64::new(0), AtomicU64::new(0)];
+static KEY_DOWN: [AtomicBool; HOTKEY_SLOTS] = [AtomicBool::new(false), AtomicBool::new(false)];
 static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 
 fn pack(hk: Hotkey) -> u64 {
@@ -40,9 +50,9 @@ pub(crate) struct HotkeyHook {
 }
 
 impl HotkeyHook {
-    pub(crate) fn start(hwnd: HWND, hotkey: Option<Hotkey>) -> Self {
+    pub(crate) fn start(hwnd: HWND, clip: Option<Hotkey>, record: Option<Hotkey>) -> Self {
         TARGET_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
-        set_hotkey(hotkey);
+        set_hotkeys(clip, record);
         let thread = std::thread::Builder::new()
             .name("ringclip-hotkey".into())
             .spawn(hook_thread)
@@ -54,12 +64,15 @@ impl HotkeyHook {
         Self { thread }
     }
 
-    pub(crate) fn set_hotkey(&self, hotkey: Option<Hotkey>) {
-        set_hotkey(hotkey);
+    pub(crate) fn set_hotkeys(&self, clip: Option<Hotkey>, record: Option<Hotkey>) {
+        set_hotkeys(clip, record);
     }
 
     pub(crate) fn stop(&mut self) {
-        ACTIVE_HOTKEY.store(0, Ordering::SeqCst);
+        for slot in 0..HOTKEY_SLOTS {
+            ACTIVE_HOTKEYS[slot].store(0, Ordering::SeqCst);
+            KEY_DOWN[slot].store(false, Ordering::SeqCst);
+        }
         let tid = HOOK_THREAD_ID.swap(0, Ordering::SeqCst);
         if tid != 0 {
             unsafe {
@@ -70,7 +83,6 @@ impl HotkeyHook {
             let _ = t.join();
         }
         TARGET_HWND.store(0, Ordering::SeqCst);
-        MAIN_KEY_DOWN.store(false, Ordering::SeqCst);
     }
 }
 
@@ -80,10 +92,60 @@ impl Drop for HotkeyHook {
     }
 }
 
-fn set_hotkey(hotkey: Option<Hotkey>) {
-    let packed = hotkey.map(pack).unwrap_or(0);
-    ACTIVE_HOTKEY.store(packed, Ordering::SeqCst);
-    MAIN_KEY_DOWN.store(false, Ordering::SeqCst);
+fn set_hotkeys(clip: Option<Hotkey>, record: Option<Hotkey>) {
+    ACTIVE_HOTKEYS[0].store(clip.map(pack).unwrap_or(0), Ordering::SeqCst);
+    ACTIVE_HOTKEYS[1].store(record.map(pack).unwrap_or(0), Ordering::SeqCst);
+    for slot in 0..HOTKEY_SLOTS {
+        KEY_DOWN[slot].store(false, Ordering::SeqCst);
+    }
+}
+
+/// Matches one key event against the configured hotkeys.
+///
+/// Returns `Some(1)` for the save-clip hotkey and `Some(2)` for the
+/// start/stop recording hotkey on a fresh key press. Key releases clear the
+/// pressed latch so the next press fires again.
+pub(crate) unsafe fn key_event(vk: u32, down: bool, alt_flag: bool) -> Option<u32> {
+    let modifiers = unsafe { current_modifiers(alt_flag) };
+    let mut fired = None;
+    for slot in 0..HOTKEY_SLOTS {
+        let packed = ACTIVE_HOTKEYS[slot].load(Ordering::Relaxed);
+        if packed == 0 {
+            continue;
+        }
+        let target_vk = (packed & 0xFFFF_FFFF) as u32;
+        if target_vk != vk {
+            continue;
+        }
+        if !down {
+            KEY_DOWN[slot].store(false, Ordering::Relaxed);
+            continue;
+        }
+        let target_mods = (packed >> 32) as u32;
+        if modifiers == target_mods {
+            if !KEY_DOWN[slot].swap(true, Ordering::Relaxed) {
+                fired = Some(slot as u32 + 1);
+            }
+        } else {
+            KEY_DOWN[slot].store(false, Ordering::Relaxed);
+        }
+    }
+    fired
+}
+
+/// Posts the hotkey message to the tray window when a key event matches.
+pub(crate) fn post_match(slot: u32) {
+    let hwnd_raw = TARGET_HWND.load(Ordering::Relaxed);
+    if hwnd_raw != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(hwnd_raw as *mut _)),
+                WM_APP_HOOK_HOTKEY,
+                WPARAM(slot as usize),
+                LPARAM(0),
+            );
+        }
+    }
 }
 
 fn hook_thread() {
@@ -96,7 +158,7 @@ fn hook_thread() {
     let hook = match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0) } {
         Ok(h) => h,
         Err(e) => {
-            tracing::warn!(error = %e, "SetWindowsHookExW(WH_KEYBOARD_LL) failed; using RegisterHotKey only");
+            tracing::warn!(error = %e, "SetWindowsHookExW(WH_KEYBOARD_LL) failed; using RegisterHotKey and raw input");
             return;
         }
     };
@@ -133,33 +195,14 @@ unsafe fn current_modifiers(alt_flag: bool) -> u32 {
 unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
         if code == HC_ACTION as i32 && lparam.0 != 0 {
-            let packed = ACTIVE_HOTKEY.load(Ordering::Relaxed);
-            if packed != 0 {
-                let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-                let target_vk = (packed & 0xFFFF_FFFF) as u32;
-                if kb.vkCode == target_vk {
-                    let msg = wparam.0 as u32;
-                    if msg == WM_KEYUP || msg == WM_SYSKEYUP {
-                        MAIN_KEY_DOWN.store(false, Ordering::Relaxed);
-                    } else if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
-                        let target_mods = (packed >> 32) as u32;
-                        let alt_flag = kb.flags.0 & LLKHF_ALTDOWN.0 != 0;
-                        if current_modifiers(alt_flag) == target_mods {
-                            if !MAIN_KEY_DOWN.swap(true, Ordering::Relaxed) {
-                                let hwnd_raw = TARGET_HWND.load(Ordering::Relaxed);
-                                if hwnd_raw != 0 {
-                                    let _ = PostMessageW(
-                                        Some(HWND(hwnd_raw as *mut _)),
-                                        WM_APP_HOOK_HOTKEY,
-                                        WPARAM(0),
-                                        LPARAM(0),
-                                    );
-                                }
-                            }
-                        } else {
-                            MAIN_KEY_DOWN.store(false, Ordering::Relaxed);
-                        }
-                    }
+            let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+            let msg = wparam.0 as u32;
+            let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+            let up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+            if down || up {
+                let alt_flag = kb.flags.0 & LLKHF_ALTDOWN.0 != 0;
+                if let Some(slot) = key_event(kb.vkCode, down, alt_flag) {
+                    post_match(slot);
                 }
             }
         }

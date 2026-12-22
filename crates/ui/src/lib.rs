@@ -10,7 +10,7 @@ mod icon;
 mod overlay;
 mod settings;
 
-use hotkey_hook::{HotkeyHook, WM_APP_HOOK_HOTKEY};
+use hotkey_hook::{HotkeyHook, WM_APP_HOOK_HOTKEY, key_event};
 use ringclip_core::{Config, hotkey::parse_hotkey, is_self_elevated};
 use std::sync::Once;
 use std::time::{Duration, Instant};
@@ -20,6 +20,10 @@ use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, RegisterHotKey, UnregisterHotKey,
+};
+use windows::Win32::UI::Input::{
+    GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RIDEV_INPUTSINK,
+    RID_INPUT, RIM_TYPEKEYBOARD, RegisterRawInputDevices,
 };
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_ERROR, NIIF_INFO, NIIF_NOSOUND, NIIF_WARNING,
@@ -48,6 +52,8 @@ pub enum NoticeKind {
 pub enum MenuAction {
     /// "Save clip now" was chosen.
     SaveClip,
+    /// "Start/stop recording" was chosen.
+    ToggleRecording,
     /// "Open clips folder" was chosen.
     OpenClipsFolder,
     /// "Play last clip" was chosen.
@@ -64,8 +70,10 @@ pub enum MenuAction {
 
 /// UI callbacks. All closures run on the UI thread.
 pub struct UiCallbacks {
-    /// Global hotkey pressed.
+    /// Save-clip hotkey pressed.
     pub on_hotkey: Box<dyn FnMut()>,
+    /// Start/stop recording hotkey pressed.
+    pub on_record_hotkey: Box<dyn FnMut()>,
     /// Tray menu / icon action.
     pub on_menu: Box<dyn FnMut(MenuAction)>,
     /// Save button in the settings window. Returns `Err(message)` to keep the
@@ -77,6 +85,7 @@ impl Default for UiCallbacks {
     fn default() -> Self {
         Self {
             on_hotkey: Box::new(|| {}),
+            on_record_hotkey: Box::new(|| {}),
             on_menu: Box::new(|_| {}),
             on_save_settings: Box::new(|_| Ok(())),
         }
@@ -98,6 +107,7 @@ const WM_APP_ACTIVATE: u32 = 0x8000 + 4;
 const TRAY_CLASS: PCWSTR = w!("RingClipTrayWindow");
 const TRAY_UID: u32 = 1;
 const HOTKEY_ID: i32 = 0x5243;
+const HOTKEY_RECORD_ID: i32 = 0x5244;
 const MENU_SAVE: usize = 1001;
 const MENU_SETTINGS: usize = 1002;
 const MENU_EXIT: usize = 1003;
@@ -105,6 +115,7 @@ const MENU_FOLDER: usize = 1004;
 const MENU_PLAY: usize = 1005;
 const MENU_UPDATE: usize = 1006;
 const MENU_ADMIN: usize = 1007;
+const MENU_RECORD: usize = 1008;
 const HOTKEY_DEDUP: Duration = Duration::from_millis(250);
 
 /// Maximum number of `WM_APP_NOTIFY` payloads that can be queued.
@@ -186,8 +197,10 @@ pub(crate) struct UiShared {
     pub(crate) config: Config,
     pub(crate) callbacks: UiCallbacks,
     pub(crate) hotkey_registered: bool,
+    pub(crate) record_hotkey_registered: bool,
     pub(crate) hotkey_hook: Option<HotkeyHook>,
     pub(crate) last_hotkey_fire: Option<Instant>,
+    pub(crate) last_record_fire: Option<Instant>,
     pub(crate) settings_hwnd: HWND,
 }
 
@@ -198,20 +211,30 @@ impl UiShared {
         }
     }
 
-    /// Fires the hotkey callback, deduplicating `RegisterHotKey` and
-    /// `WH_KEYBOARD_LL` triggers for the same physical press.
-    pub(crate) fn trigger_hotkey(&mut self, source: &'static str) {
-        if let Some(last) = self.last_hotkey_fire {
-            if last.elapsed() < HOTKEY_DEDUP {
+    /// Fires a hotkey callback, deduplicating `RegisterHotKey`, the
+    /// `WH_KEYBOARD_LL` hook and raw input for the same physical press.
+    /// `slot` is 0 for save clip and 1 for start/stop recording.
+    pub(crate) fn trigger_hotkey(&mut self, slot: usize, source: &'static str) {
+        let last = if slot == 0 {
+            &mut self.last_hotkey_fire
+        } else {
+            &mut self.last_record_fire
+        };
+        if let Some(t) = last {
+            if t.elapsed() < HOTKEY_DEDUP {
                 return;
             }
         }
-        self.last_hotkey_fire = Some(Instant::now());
-        tracing::debug!(source, "hotkey triggered");
-        (self.callbacks.on_hotkey)();
+        *last = Some(Instant::now());
+        tracing::debug!(source, slot, "hotkey triggered");
+        if slot == 0 {
+            (self.callbacks.on_hotkey)();
+        } else {
+            (self.callbacks.on_record_hotkey)();
+        }
     }
 
-    /// Registers the configured global hotkey and arms the low-level keyboard
+    /// Registers the configured global hotkeys and arms the low-level keyboard
     /// hook backup. Returns a message if `RegisterHotKey` fails.
     pub(crate) fn apply_hotkey(&mut self) -> Result<(), String> {
         unsafe {
@@ -219,21 +242,110 @@ impl UiShared {
                 let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_ID);
                 self.hotkey_registered = false;
             }
+            if self.record_hotkey_registered {
+                let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_RECORD_ID);
+                self.record_hotkey_registered = false;
+            }
             let hk = parse_hotkey(&self.config.hotkey)
                 .ok_or_else(|| format!("invalid hotkey \"{}\"", self.config.hotkey))?;
+            let rec = parse_hotkey(&self.config.record_hotkey);
             if let Some(hook) = &self.hotkey_hook {
-                hook.set_hotkey(Some(hk));
+                hook.set_hotkeys(Some(hk), rec);
             } else {
-                self.hotkey_hook = Some(HotkeyHook::start(self.hwnd, Some(hk)));
+                self.hotkey_hook = Some(HotkeyHook::start(self.hwnd, Some(hk), rec));
             }
             let modifiers = HOT_KEY_MODIFIERS(hk.modifiers | ringclip_core::hotkey::MOD_NOREPEAT);
-            RegisterHotKey(Some(self.hwnd), HOTKEY_ID, modifiers, hk.vk)
-                .map_err(|e| format!("hotkey {} is already in use ({e})", hk.label()))?;
-            self.hotkey_registered = true;
+            let clip_result = RegisterHotKey(Some(self.hwnd), HOTKEY_ID, modifiers, hk.vk);
+            if clip_result.is_ok() {
+                self.hotkey_registered = true;
+            }
+            let mut record_error = None;
+            if let Some(rec) = rec {
+                let rec_mods =
+                    HOT_KEY_MODIFIERS(rec.modifiers | ringclip_core::hotkey::MOD_NOREPEAT);
+                match RegisterHotKey(Some(self.hwnd), HOTKEY_RECORD_ID, rec_mods, rec.vk) {
+                    Ok(()) => {
+                        self.record_hotkey_registered = true;
+                        tracing::info!(hotkey = %rec.label(), "record hotkey registered");
+                    }
+                    Err(e) => {
+                        record_error = Some(format!(
+                            "record hotkey {} is already in use ({e})",
+                            rec.label()
+                        ));
+                    }
+                }
+            }
+            if let Err(e) = clip_result {
+                // The low-level hook and raw input still catch the key.
+                return Err(format!("hotkey {} is already in use ({e})", hk.label()));
+            }
+            if let Some(msg) = record_error {
+                tracing::warn!("{msg}");
+                return Err(msg);
+            }
             tracing::info!(hotkey = %hk.label(), "global hotkey registered");
             Ok(())
         }
     }
+}
+
+/// Registers keyboard raw input for the tray window with `RIDEV_INPUTSINK`
+/// so hotkeys also arrive while a fullscreen game has focus.
+unsafe fn register_raw_keyboard(hwnd: HWND) {
+    let device = RAWINPUTDEVICE {
+        usUsagePage: 0x01, // generic desktop controls
+        usUsage: 0x06,     // keyboard
+        dwFlags: RIDEV_INPUTSINK,
+        hwndTarget: hwnd,
+    };
+    match unsafe {
+        RegisterRawInputDevices(&[device], std::mem::size_of::<RAWINPUTDEVICE>() as u32)
+    } {
+        Ok(()) => tracing::info!("raw keyboard input listener active"),
+        Err(e) => tracing::warn!(error = %e, "raw keyboard input registration failed"),
+    }
+}
+
+/// Reads one `WM_INPUT` message and matches it against the hotkeys.
+/// Returns `Some(1)` for save clip and `Some(2)` for start/stop recording.
+unsafe fn raw_input_slot(lparam: LPARAM) -> Option<u32> {
+    let handle = HRAWINPUT(lparam.0 as *mut _);
+    let header_size = std::mem::size_of::<RAWINPUTHEADER>() as u32;
+    let mut size = 0u32;
+    let queried = unsafe { GetRawInputData(handle, RID_INPUT, None, &mut size, header_size) };
+    if queried == u32::MAX || size == 0 || size > 4096 {
+        return None;
+    }
+    // 8-byte aligned storage large enough for a keyboard RAWINPUT.
+    let mut buf = [0u64; 64];
+    if size as usize > std::mem::size_of_val(&buf) {
+        return None;
+    }
+    let mut got = size;
+    let read = unsafe {
+        GetRawInputData(
+            handle,
+            RID_INPUT,
+            Some(buf.as_mut_ptr() as *mut _),
+            &mut got,
+            header_size,
+        )
+    };
+    if read == u32::MAX || read == 0 {
+        return None;
+    }
+    let raw = unsafe { &*(buf.as_ptr() as *const RAWINPUT) };
+    if raw.header.dwType != RIM_TYPEKEYBOARD.0 {
+        return None;
+    }
+    let kb = unsafe { raw.data.keyboard };
+    if kb.VKey == 0 || kb.VKey == 0xFF {
+        return None;
+    }
+    // RI_KEY_BREAK (bit 0) marks a key release.
+    let down = kb.Flags & 0x01 == 0;
+    unsafe { key_event(kb.VKey as u32, down, false) }
 }
 
 pub(crate) unsafe fn shared_from(hwnd: HWND) -> Option<&'static mut UiShared> {
@@ -361,8 +473,10 @@ impl TrayApp {
                 config,
                 callbacks,
                 hotkey_registered: false,
+                record_hotkey_registered: false,
                 hotkey_hook: None,
                 last_hotkey_fire: None,
+                last_record_fire: None,
                 settings_hwnd: HWND(std::ptr::null_mut()),
             }));
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, shared as isize);
@@ -376,6 +490,7 @@ impl TrayApp {
             };
             let tip = "ringclip - ready";
             add_tray_icon(hwnd, tip, icon);
+            register_raw_keyboard(hwnd);
 
             let app = Self {
                 shared,
@@ -437,6 +552,10 @@ impl TrayApp {
                     let _ = UnregisterHotKey(Some(shared.hwnd), HOTKEY_ID);
                     shared.hotkey_registered = false;
                 }
+                if shared.record_hotkey_registered {
+                    let _ = UnregisterHotKey(Some(shared.hwnd), HOTKEY_RECORD_ID);
+                    shared.record_hotkey_registered = false;
+                }
                 let nid = zeroed_nid(shared.hwnd);
                 let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
                 let _ = DestroyWindow(shared.hwnd);
@@ -458,6 +577,9 @@ impl Drop for TrayApp {
                     let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
                     if shared.hotkey_registered {
                         let _ = UnregisterHotKey(Some(shared.hwnd), HOTKEY_ID);
+                    }
+                    if shared.record_hotkey_registered {
+                        let _ = UnregisterHotKey(Some(shared.hwnd), HOTKEY_RECORD_ID);
                     }
                     let _ = DestroyWindow(shared.hwnd);
                 }
@@ -553,6 +675,16 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         };
         let save_wide = wide(&save_text);
         let _ = AppendMenuW(menu, MF_STRING, MENU_SAVE, pcwstr(&save_wide));
+        let rec_hotkey = shared_from(hwnd)
+            .map(|s| s.config.record_hotkey.clone())
+            .unwrap_or_default();
+        let record_text = if rec_hotkey.is_empty() {
+            "Start/stop recording".to_string()
+        } else {
+            format!("Start/stop recording\t{rec_hotkey}")
+        };
+        let record_wide = wide(&record_text);
+        let _ = AppendMenuW(menu, MF_STRING, MENU_RECORD, pcwstr(&record_wide));
         let _ = AppendMenuW(menu, MF_STRING, MENU_FOLDER, w!("Open clips folder"));
         let _ = AppendMenuW(menu, MF_STRING, MENU_PLAY, w!("Play last clip"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
@@ -582,6 +714,7 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         let action = match chosen.0 as usize {
             MENU_SAVE => Some(MenuAction::SaveClip),
+            MENU_RECORD => Some(MenuAction::ToggleRecording),
             MENU_FOLDER => Some(MenuAction::OpenClipsFolder),
             MENU_PLAY => Some(MenuAction::PlayLastClip),
             MENU_SETTINGS => Some(MenuAction::OpenSettings),
@@ -619,15 +752,26 @@ unsafe extern "system" fn tray_proc(
         match msg {
             WM_HOTKEY => {
                 if let Some(shared) = shared_from(hwnd) {
-                    shared.trigger_hotkey("RegisterHotKey");
+                    let slot = if wparam.0 as i32 == HOTKEY_RECORD_ID { 1 } else { 0 };
+                    shared.trigger_hotkey(slot, "RegisterHotKey");
                 }
                 LRESULT(0)
             }
             WM_APP_HOOK_HOTKEY => {
                 if let Some(shared) = shared_from(hwnd) {
-                    shared.trigger_hotkey("WH_KEYBOARD_LL");
+                    let slot = if wparam.0 >= 2 { 1 } else { 0 };
+                    shared.trigger_hotkey(slot, "WH_KEYBOARD_LL");
                 }
                 LRESULT(0)
+            }
+            WM_INPUT => {
+                if let Some(slot) = raw_input_slot(lparam) {
+                    if let Some(shared) = shared_from(hwnd) {
+                        shared.trigger_hotkey(if slot >= 2 { 1 } else { 0 }, "raw input");
+                    }
+                }
+                // Raw input requires DefWindowProcW for message cleanup.
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_TRAY => {
                 let event = (lparam.0 & 0xFFFF) as u32;

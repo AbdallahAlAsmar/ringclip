@@ -69,10 +69,17 @@ impl Drop for HighResTimerGuard {
     }
 }
 
+/// Duration used while a manual recording runs: long enough that the ring
+/// buffer keeps everything until the user stops the recording. The memory
+/// cap still bounds RAM use.
+const RECORDING_DURATION_100NS: i64 = 24 * 60 * 60 * 10_000_000;
+
 /// Commands processed by the engine thread.
 pub enum EngineCommand {
     /// Save the current replay buffer as an `.mp4` clip (hotkey / tray menu).
     Flush,
+    /// Start or stop a manual screen recording (hotkey / tray menu).
+    ToggleRecording,
     /// Settings were saved; apply them live where possible.
     UpdateConfig(Box<Config>),
     /// Event from the game detector.
@@ -400,6 +407,13 @@ impl CaptureSession {
     /// Shared replay buffer.
     pub fn ring(&self) -> &Arc<Mutex<RingBuffer>> {
         &self.ring
+    }
+
+    /// Drops the samples currently in the ring buffer.
+    pub fn clear_ring(&self) {
+        if let Ok(mut rb) = self.ring.lock() {
+            rb.clear();
+        }
     }
 
     /// Frames submitted to the encoder so far.
@@ -1013,6 +1027,64 @@ fn game_slug(game: Option<&str>) -> Option<String> {
     if out.is_empty() { None } else { Some(out) }
 }
 
+/// Subfolder name for a game (or `Desktop` when no game is captured).
+/// Known titles get a friendly name; other executables are title-cased.
+fn game_folder_name(game: Option<&str>) -> String {
+    let Some(raw) = game else {
+        return "Desktop".to_string();
+    };
+    let mut exe = raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(raw)
+        .trim()
+        .to_ascii_lowercase();
+    if let Some(stem) = exe.strip_suffix(".exe") {
+        exe = stem.to_string();
+    }
+    let known = match exe.as_str() {
+        "league of legends" | "leagueoflegends" => Some("League of Legends"),
+        "valorant-win64-shipping" | "valorant" => Some("Valorant"),
+        "fortniteclient-win64-shipping" => Some("Fortnite"),
+        "cs2" => Some("Counter-Strike 2"),
+        "gta5" | "gta5_enhanced" => Some("Grand Theft Auto V"),
+        "r5apex" => Some("Apex Legends"),
+        "overwatch" => Some("Overwatch"),
+        "dota2" => Some("Dota 2"),
+        "eldenring" => Some("Elden Ring"),
+        "rocketleague" => Some("Rocket League"),
+        "minecraft.windows" | "javaw" | "minecraft" => Some("Minecraft"),
+        "rustclient" => Some("Rust"),
+        "tslgame" => Some("PUBG"),
+        "warframe.x64" => Some("Warframe"),
+        "destiny2" => Some("Destiny 2"),
+        "rainbowsix" | "r6" => Some("Rainbow Six Siege"),
+        "fivem" => Some("FiveM"),
+        _ => None,
+    };
+    if let Some(name) = known {
+        return name.to_string();
+    }
+    let mut out = String::new();
+    for word in exe.split(['_', '-', ' ']).filter(|w| !w.is_empty()) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        let mut chars = word.chars();
+        if let Some(first) = chars.next() {
+            out.extend(first.to_uppercase());
+            out.extend(chars);
+        }
+    }
+    let out: String = out.chars().take(48).collect();
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        "Other".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn clip_path(dir: &Path, game: Option<&str>) -> PathBuf {
     let stamp = timestamp_name();
     let base = match game_slug(game) {
@@ -1094,7 +1166,10 @@ fn flush_clip(
     };
     let metas = session.audio_metas();
     let video_meta = session.video_meta();
-    let out_dir = cfg.output_path();
+    let mut out_dir = cfg.output_path();
+    if cfg.subfolder_per_game {
+        out_dir = out_dir.join(game_folder_name(game));
+    }
     let path = clip_path(&out_dir, game);
     let audio_tracks = metas
         .tracks
@@ -1179,6 +1254,8 @@ struct Engine {
     last_start_notice: Option<(String, Instant)>,
     /// Cooldown for the elevated-game UIPI warning toast.
     last_elevated_notice: Option<(String, Instant)>,
+    /// True while a manual screen recording is running.
+    manual_recording: bool,
 }
 
 fn engine_main(
@@ -1197,6 +1274,7 @@ fn engine_main(
         current_game: None,
         last_start_notice: None,
         last_elevated_notice: None,
+        manual_recording: false,
     };
     engine.run();
     tracing::info!("engine stopped");
@@ -1256,6 +1334,22 @@ impl Engine {
                     "ringclip",
                     "No clip to save: the replay buffer is not running. Start a game or turn on desktop capture.",
                 ),
+                EngineCommand::ToggleRecording => {
+                    if self.manual_recording {
+                        self.manual_recording = false;
+                    } else {
+                        self.manual_recording = true;
+                        self.notifier.notify(
+                            NoticeKind::Info,
+                            "Recording started",
+                            &format!(
+                                "Press {} again to stop",
+                                self.config.record_hotkey
+                            ),
+                        );
+                        self.drive_session();
+                    }
+                }
                 EngineCommand::UpdateConfig(cfg) => {
                     let was_desktop = self.config.capture_desktop;
                     self.config = *cfg;
@@ -1291,6 +1385,10 @@ impl Engine {
         loop {
             let game = if self.config.capture_desktop {
                 None
+            } else if self.manual_recording {
+                // Manual recording runs with the foreground game if there is
+                // one, and captures the desktop otherwise.
+                self.current_game.clone()
             } else {
                 if !self.config.auto_detect_games {
                     return;
@@ -1342,6 +1440,10 @@ impl Engine {
                     return SessionEnd::Stopped;
                 }
             };
+            if self.manual_recording {
+                session.clear_ring();
+                session.set_buffer_duration(RECORDING_DURATION_100NS);
+            }
             if desktop {
                 self.notifier.set_status("ringclip - buffering desktop");
             } else {
@@ -1401,6 +1503,42 @@ impl Engine {
                             game_name.as_deref(),
                             &self.last_clip,
                         ),
+                        Ok(EngineCommand::ToggleRecording) => {
+                            if self.manual_recording {
+                                self.manual_recording = false;
+                                session.set_buffer_duration(self.config.buffer_duration_100ns());
+                                tracing::info!(
+                                    exe = game_name.as_deref().unwrap_or(""),
+                                    "manual recording stopped; saving"
+                                );
+                                flush_clip(
+                                    &session,
+                                    &self.config,
+                                    &self.notifier,
+                                    game_name.as_deref(),
+                                    &self.last_clip,
+                                );
+                                if self.current_game.is_none() && !self.config.capture_desktop {
+                                    break 'session;
+                                }
+                            } else {
+                                self.manual_recording = true;
+                                session.clear_ring();
+                                session.set_buffer_duration(RECORDING_DURATION_100NS);
+                                tracing::info!(
+                                    exe = game_name.as_deref().unwrap_or(""),
+                                    "manual recording started"
+                                );
+                                self.notifier.notify(
+                                    NoticeKind::Info,
+                                    "Recording started",
+                                    &format!(
+                                        "Press {} again to stop",
+                                        self.config.record_hotkey
+                                    ),
+                                );
+                            }
+                        }
                         Ok(EngineCommand::UpdateConfig(new_cfg)) => {
                             let audio_changed = new_cfg.loopback_audio != self.config.loopback_audio
                                 || new_cfg.audio_mode != self.config.audio_mode
@@ -1432,7 +1570,10 @@ impl Engine {
                         Ok(EngineCommand::Detector(ev)) => match ev {
                             DetectorEvent::Stopped { exe, .. } => {
                                 self.current_game = None;
-                                if desktop {
+                                if self.manual_recording {
+                                    game_name = None;
+                                    tracing::debug!(%exe, "game left the foreground; recording continues on the desktop");
+                                } else if desktop {
                                     tracing::debug!(%exe, "game left the foreground; desktop capture continues");
                                 } else {
                                     tracing::info!(%exe, "game left the foreground; stopping buffer");
@@ -1499,6 +1640,16 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn game_folder_names_are_readable() {
+        assert_eq!(game_folder_name(None), "Desktop");
+        assert_eq!(game_folder_name(Some("League of Legends.exe")), "League of Legends");
+        assert_eq!(game_folder_name(Some("VALORANT-Win64-Shipping.exe")), "Valorant");
+        assert_eq!(game_folder_name(Some("eldenring.exe")), "Elden Ring");
+        assert_eq!(game_folder_name(Some("my_game.exe")), "My Game");
+        assert_eq!(game_folder_name(Some("counter-strike 2.exe")), "Counter Strike 2");
+    }
 
     #[test]
     fn game_slug_is_safe_for_file_names() {

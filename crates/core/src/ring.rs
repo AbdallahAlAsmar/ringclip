@@ -140,6 +140,15 @@ impl RingBuffer {
         }
     }
 
+    /// Drops all buffered video and audio samples.
+    pub fn clear(&mut self) {
+        self.gops.clear();
+        self.audio[0].clear();
+        self.audio[1].clear();
+        self.video_bytes = 0;
+        self.audio_bytes = [0; AUDIO_TRACKS];
+    }
+
     /// Changes the target duration (applied live when the user saves settings).
     pub fn set_duration(&mut self, duration_100ns: i64) {
         self.duration_100ns = duration_100ns.max(1);

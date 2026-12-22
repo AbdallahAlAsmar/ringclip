@@ -170,12 +170,22 @@ fn run_tray() {
     }
     {
         let tx = tx.clone();
+        callbacks.on_record_hotkey = Box::new(move || {
+            tracing::info!("hotkey pressed: start/stop recording");
+            let _ = tx.send(EngineCommand::ToggleRecording);
+        });
+    }
+    {
+        let tx = tx.clone();
         let cell = notifier_cell.clone();
         let cfg = shared_config.clone();
         let last = last_clip.clone();
         callbacks.on_menu = Box::new(move |action| match action {
             MenuAction::SaveClip => {
                 let _ = tx.send(EngineCommand::Flush);
+            }
+            MenuAction::ToggleRecording => {
+                let _ = tx.send(EngineCommand::ToggleRecording);
             }
             MenuAction::OpenClipsFolder => {
                 let dir = cfg.read().map(|c| c.output_path()).unwrap_or_default();

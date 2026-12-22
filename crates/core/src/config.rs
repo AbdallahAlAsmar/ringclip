@@ -97,6 +97,8 @@ impl MicMode {
 pub struct Config {
     /// Global hotkey text, for example `Alt+X`.
     pub hotkey: String,
+    /// Hotkey that starts and stops a manual screen recording, for example `Alt+R`.
+    pub record_hotkey: String,
     /// Replay buffer length in seconds: 30, 60, 90, 120, 180 or 300.
     pub buffer_secs: u32,
     /// Output folder for clips. Empty means the user's Videos folder.
@@ -130,6 +132,8 @@ pub struct Config {
     pub auto_detect_games: bool,
     /// Capture the whole desktop at all times, even when no game is running.
     pub capture_desktop: bool,
+    /// Save each game in its own subfolder under the output folder.
+    pub subfolder_per_game: bool,
     /// GitHub repository for automatic updates, for example `owner/ringclip`.
     /// Empty uses the repository that built the app (set by the release
     /// workflow); when both are empty, updates are off.
@@ -140,6 +144,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             hotkey: "Alt+X".into(),
+            record_hotkey: "Alt+R".into(),
             buffer_secs: 60,
             output_dir: String::new(),
             allowlist: Vec::new(),
@@ -156,6 +161,7 @@ impl Default for Config {
             memory_cap_mb: 384,
             auto_detect_games: true,
             capture_desktop: false,
+            subfolder_per_game: true,
             update_repo: String::new(),
         }
     }
@@ -185,6 +191,10 @@ impl Config {
         self.hotkey = self.hotkey.trim().to_string();
         if parse_hotkey(&self.hotkey).is_none() {
             self.hotkey = "Alt+X".into();
+        }
+        self.record_hotkey = self.record_hotkey.trim().to_string();
+        if parse_hotkey(&self.record_hotkey).is_none() {
+            self.record_hotkey = "Alt+R".into();
         }
         self.output_dir = self.output_dir.trim().to_string();
         self.microphone_device = self.microphone_device.trim().to_string();
