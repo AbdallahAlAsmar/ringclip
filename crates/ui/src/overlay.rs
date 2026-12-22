@@ -47,6 +47,8 @@ const ACCENT_W: i32 = 4;
 const TEXT_LEFT: i32 = 20;
 const LINE_GAP: i32 = 3;
 const CORNER_RADIUS: i32 = 14;
+const BAR_H: i32 = 6;
+const BAR_GAP: i32 = 8;
 const TARGET_ALPHA: f32 = 236.0;
 const FADE_IN_SECS: f32 = 0.12;
 const FADE_OUT_SECS: f32 = 0.30;
@@ -56,6 +58,14 @@ const SND_NODEFAULT: u32 = 0x0002;
 const SND_MEMORY: u32 = 0x0004;
 
 static REGISTER_ONCE: Once = Once::new();
+
+/// Optional progress bar at the bottom of the toast.
+#[derive(Clone, Copy)]
+enum Bar {
+    None,
+    Indeterminate,
+    Determinate(f32),
+}
 
 struct ToastState {
     hwnd: HWND,
@@ -72,6 +82,8 @@ struct ToastState {
     alpha: u8,
     visible: bool,
     in_hold: bool,
+    sticky: bool,
+    bar: Bar,
 }
 
 thread_local! {
@@ -106,6 +118,8 @@ pub(crate) fn show_toast(kind: NoticeKind, title: &str, body: &str) {
         state.kind = kind;
         state.title = title;
         state.body = body;
+        state.sticky = false;
+        state.bar = Bar::None;
         state.hold_secs = match kind {
             NoticeKind::Info => 2.8,
             NoticeKind::Warning | NoticeKind::Error => 4.2,
@@ -135,6 +149,84 @@ pub(crate) fn show_toast(kind: NoticeKind, title: &str, body: &str) {
             );
             let _ = InvalidateRect(Some(state.hwnd), None, true);
             let _ = SetTimer(Some(state.hwnd), TIMER_ANIM, ANIM_INTERVAL_MS, None);
+        }
+    });
+}
+
+/// Shows or updates a sticky progress toast. `fraction` is 0.0..=1.0 for a
+/// determinate bar, or `None` for an animated bar when the total is unknown.
+/// Must be called on the UI thread.
+pub(crate) fn show_progress(title: &str, body: &str, fraction: Option<f32>) {
+    let title = title.trim().to_string();
+    let body = body.trim().to_string();
+    OVERLAY.with(|slot| {
+        if slot.borrow().is_none() {
+            let Some(state) = create_overlay() else {
+                return;
+            };
+            *slot.borrow_mut() = Some(state);
+        }
+        let mut slot_guard = slot.borrow_mut();
+        let Some(state) = slot_guard.as_mut() else {
+            return;
+        };
+        let was_visible = state.visible;
+        state.kind = NoticeKind::Info;
+        state.title = title;
+        state.body = body;
+        state.sticky = true;
+        state.bar = match fraction {
+            Some(f) => Bar::Determinate(f.clamp(0.0, 1.0)),
+            None => Bar::Indeterminate,
+        };
+        let (w, h, title_h) = measure_toast(state);
+        let size_changed = w != state.width || h != state.height;
+        state.width = w;
+        state.height = h;
+        state.title_h = title_h;
+        let (x, y) = top_right_on_active_monitor(w);
+        if !was_visible {
+            state.shown_at = Instant::now();
+            state.alpha = 12;
+        }
+        state.visible = true;
+        state.in_hold = false;
+        unsafe {
+            if size_changed {
+                let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, CORNER_RADIUS, CORNER_RADIUS);
+                let _ = SetWindowRgn(state.hwnd, Some(rgn), true);
+            }
+            let _ = SetLayeredWindowAttributes(state.hwnd, COLORREF(0), state.alpha, LWA_ALPHA);
+            let _ = SetWindowPos(
+                state.hwnd,
+                Some(HWND_TOPMOST),
+                x,
+                y,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            let _ = InvalidateRect(Some(state.hwnd), None, true);
+            let _ = SetTimer(Some(state.hwnd), TIMER_ANIM, ANIM_INTERVAL_MS, None);
+        }
+    });
+}
+
+/// Hides the sticky progress toast, if one is visible (UI thread).
+pub(crate) fn clear_progress() {
+    OVERLAY.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if let Some(state) = guard.as_mut() {
+            if state.sticky {
+                state.sticky = false;
+                state.bar = Bar::None;
+                state.visible = false;
+                state.alpha = 0;
+                unsafe {
+                    let _ = KillTimer(Some(state.hwnd), TIMER_ANIM);
+                    let _ = ShowWindow(state.hwnd, SW_HIDE);
+                }
+            }
         }
     });
 }
@@ -199,6 +291,8 @@ fn create_overlay() -> Option<ToastState> {
             alpha: 0,
             visible: false,
             in_hold: false,
+            sticky: false,
+            bar: Bar::None,
         })
     }
 }
@@ -297,6 +391,11 @@ fn measure_toast(state: &ToastState) -> (i32, i32, i32) {
         } else {
             title_h
         };
+        let content_h = if matches!(state.bar, Bar::None) {
+            content_h
+        } else {
+            content_h + BAR_GAP + BAR_H
+        };
         let height = (PAD_Y * 2 + content_h).max(48);
         (width, height, title_h)
     }
@@ -389,6 +488,11 @@ unsafe fn paint_overlay(hwnd: HWND) {
                     DT_SINGLELINE | DT_NOPREFIX | DT_LEFT | DT_END_ELLIPSIS,
                 );
             }
+            let text_bottom = if matches!(state.bar, Bar::None) {
+                h - PAD_Y
+            } else {
+                h - PAD_Y - BAR_GAP - BAR_H
+            };
             if !state.body.is_empty() {
                 SelectObject(dc, font_or_default(state.body_font));
                 let _ = SetTextColor(dc, COLORREF(0x00E1_D5CB)); // #CBD5E1
@@ -396,7 +500,7 @@ unsafe fn paint_overlay(hwnd: HWND) {
                     left: TEXT_LEFT,
                     top: title_rc.bottom + LINE_GAP,
                     right: w - PAD_X,
-                    bottom: h - PAD_Y,
+                    bottom: text_bottom,
                 };
                 let mut body_w: Vec<u16> = state.body.encode_utf16().collect();
                 DrawTextW(
@@ -407,6 +511,44 @@ unsafe fn paint_overlay(hwnd: HWND) {
                 );
             }
             SelectObject(dc, old);
+
+            // Progress bar track and fill.
+            match state.bar {
+                Bar::None => {}
+                Bar::Indeterminate | Bar::Determinate(_) => {
+                    let x0 = TEXT_LEFT;
+                    let x1 = w - PAD_X;
+                    let y0 = h - PAD_Y - BAR_H;
+                    let y1 = y0 + BAR_H;
+                    let track_rgn = CreateRoundRectRgn(x0, y0, x1 + 1, y1 + 1, BAR_H, BAR_H);
+                    let track = CreateSolidBrush(COLORREF(0x0046_342A)); // #2A3446
+                    let _ = FillRgn(dc, track_rgn, track);
+                    let _ = DeleteObject(track.into());
+                    let _ = DeleteObject(track_rgn.into());
+                    let track_w = (x1 - x0).max(1);
+                    let (fx0, fx1) = match state.bar {
+                        Bar::Determinate(f) => {
+                            let fw = ((track_w as f32) * f.clamp(0.0, 1.0)).round() as i32;
+                            (x0, x0 + fw)
+                        }
+                        Bar::Indeterminate => {
+                            let block = (track_w / 3).max(BAR_H * 2);
+                            let travel = (track_w - block).max(1);
+                            let t = state.shown_at.elapsed().as_secs_f32();
+                            let off = (travel as f32 * (t / 1.1).fract()) as i32;
+                            (x0 + off, x0 + off + block)
+                        }
+                        Bar::None => (x0, x0),
+                    };
+                    if fx1 - fx0 >= 2 {
+                        let fill_rgn = CreateRoundRectRgn(fx0, y0, fx1 + 1, y1 + 1, BAR_H, BAR_H);
+                        let fill = CreateSolidBrush(COLORREF(accent_color(state.kind)));
+                        let _ = FillRgn(dc, fill_rgn, fill);
+                        let _ = DeleteObject(fill.into());
+                        let _ = DeleteObject(fill_rgn.into());
+                    }
+                }
+            }
         });
         let _ = EndPaint(hwnd, &ps);
     }
@@ -421,6 +563,30 @@ fn animation_step(hwnd: HWND) {
         if !state.visible {
             unsafe {
                 let _ = KillTimer(Some(hwnd), TIMER_ANIM);
+            }
+            return;
+        }
+        if state.sticky {
+            // Progress toast: fade in, then stay visible until replaced or cleared.
+            if state.alpha < TARGET_ALPHA as u8 {
+                let t = state.shown_at.elapsed().as_secs_f32();
+                let factor = (t / FADE_IN_SECS).clamp(0.0, 1.0);
+                let alpha = (TARGET_ALPHA * factor).round().clamp(0.0, 255.0) as u8;
+                if alpha != state.alpha {
+                    state.alpha = alpha;
+                    unsafe {
+                        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+                    }
+                }
+            }
+            match state.bar {
+                Bar::Indeterminate => unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                },
+                _ if state.alpha >= TARGET_ALPHA as u8 => unsafe {
+                    let _ = KillTimer(Some(hwnd), TIMER_ANIM);
+                },
+                _ => {}
             }
             return;
         }

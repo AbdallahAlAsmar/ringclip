@@ -30,6 +30,8 @@ const ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
 const FLAG_SECURE: u32 = 0x0080_0000;
 /// `WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER`.
 const QUERY_STATUS_CODE_NUMBER: u32 = 19 | 0x2000_0000;
+/// `WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER`.
+const QUERY_CONTENT_LENGTH_NUMBER: u32 = 5 | 0x2000_0000;
 /// Largest update file accepted (bytes), to protect RAM and disk.
 const MAX_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
 
@@ -152,6 +154,7 @@ pub fn spawn_check(
         .spawn(move || {
             if let Err(e) = check_and_apply(&repo, manual, &worker_notifier, &tx) {
                 tracing::warn!(error = %e, "update check failed");
+                worker_notifier.clear_progress();
                 if manual {
                     worker_notifier.notify(
                         NoticeKind::Warning,
@@ -213,22 +216,50 @@ pub fn check_and_apply(
         return Ok(());
     };
     tracing::info!(repo, latest = %release.tag, "downloading update");
-    notifier.notify(
-        NoticeKind::Info,
-        "Updating ringclip",
-        &format!("Downloading version {}...", release.tag),
-    );
-    let bytes = http_get(&url, &format!("User-Agent: {USER_AGENT}\r\n"))?;
+    let download_body = format!("Downloading version {}...", release.tag);
+    notifier.progress("Updating ringclip", &download_body, Some(0.0));
+    let mut last_percent = -99i32;
+    let bytes = http_get(
+        &url,
+        &format!("User-Agent: {USER_AGENT}\r\n"),
+        &mut |done, total| {
+            let percent = total
+                .filter(|&t| t > 0)
+                .map(|t| ((done.min(t) * 100) / t) as i32);
+            let key = percent.unwrap_or(-1);
+            if key == last_percent {
+                return;
+            }
+            last_percent = key;
+            let body = match percent {
+                Some(p) => format!("Downloading version {}... {p}%", release.tag),
+                None => download_body.clone(),
+            };
+            let fraction = total.map(|t| {
+                if t > 0 {
+                    (done as f32 / t as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+            });
+            notifier.progress("Updating ringclip", &body, fraction);
+        },
+    )?;
     if bytes.len() <= 100_000 || !bytes.starts_with(b"MZ") {
         return Err("the downloaded update is not a valid Windows program".into());
     }
+    notifier.progress(
+        "Updating ringclip",
+        &format!("Installing version {}...", release.tag),
+        None,
+    );
     let dir = update_dir();
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let new_exe = dir.join("ringclip-new.exe");
     std::fs::write(&new_exe, &bytes)
         .map_err(|e| format!("cannot write {}: {e}", new_exe.display()))?;
-    install_and_restart(&new_exe)?;
+    install_and_restart(&new_exe, &release.tag)?;
     tracing::info!(
         repo,
         latest = %release.tag,
@@ -249,7 +280,7 @@ pub fn latest_release(repo: &str) -> Result<Release, String> {
     let headers = format!(
         "User-Agent: {USER_AGENT}\r\nAccept: application/vnd.github+json\r\n"
     );
-    let body = http_get(&url, &headers).map_err(|e| {
+    let body = http_get(&url, &headers, &mut |_, _| {}).map_err(|e| {
         if e == "HTTP 404" {
             "no published release found for this repository".to_string()
         } else {
@@ -383,8 +414,13 @@ fn parse_url(url: &str) -> Result<UrlParts, String> {
 
 /// Downloads `url` with WinHTTP. Redirects (including the GitHub asset
 /// redirect) are followed automatically. Returns an error for any status
-/// other than 200.
-fn http_get(url: &str, headers: &str) -> Result<Vec<u8>, String> {
+/// other than 200. `on_progress` is called with the bytes received so far and
+/// the total size when the server sends a content length.
+fn http_get(
+    url: &str,
+    headers: &str,
+    on_progress: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<Vec<u8>, String> {
     let parts = parse_url(url)?;
     let agent = wide(USER_AGENT);
     let session = HttpHandle(unsafe {
@@ -462,6 +498,20 @@ fn http_get(url: &str, headers: &str) -> Result<Vec<u8>, String> {
     if status != 200 {
         return Err(format!("HTTP {status}"));
     }
+    let mut total_len: u64 = 0;
+    let mut total_size = std::mem::size_of::<u64>() as u32;
+    let have_total = unsafe {
+        WinHttpQueryHeaders(
+            request.0,
+            QUERY_CONTENT_LENGTH_NUMBER,
+            std::ptr::null(),
+            &mut total_len as *mut u64 as *mut c_void,
+            &mut total_size,
+            std::ptr::null_mut(),
+        )
+    } != 0
+        && total_len > 0;
+    let total = if have_total { Some(total_len) } else { None };
     let mut body: Vec<u8> = Vec::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
@@ -493,6 +543,7 @@ fn http_get(url: &str, headers: &str) -> Result<Vec<u8>, String> {
             return Err("the update file is too large".into());
         }
         body.extend_from_slice(&buf[..read as usize]);
+        on_progress(body.len() as u64, total);
     }
     Ok(body)
 }
@@ -519,7 +570,7 @@ fn old_exe_path(current: &Path) -> PathBuf {
 /// current program is renamed to `<name>.old`, the new file takes its place
 /// and a new process starts with `--wait-pid <old pid>`. If starting the new
 /// process fails, the old program is restored.
-fn install_and_restart(new_exe: &Path) -> Result<(), String> {
+fn install_and_restart(new_exe: &Path, tag: &str) -> Result<(), String> {
     let current = std::env::current_exe()
         .map_err(|e| format!("cannot find the ringclip program: {e}"))?;
     let old = old_exe_path(&current);
@@ -540,7 +591,16 @@ fn install_and_restart(new_exe: &Path) -> Result<(), String> {
     // returns ERROR_NOT_SUPPORTED (50) for the in-place swap in this app, but
     // `start` launches the same image reliably.
     let status = std::process::Command::new("cmd")
-        .args(["/c", "start", "", &current_str, "--wait-pid", &pid])
+        .args([
+            "/c",
+            "start",
+            "",
+            &current_str,
+            "--wait-pid",
+            &pid,
+            "--updated",
+            tag,
+        ])
         .status();
     match status {
         Ok(s) if s.success() => Ok(()),
@@ -559,8 +619,9 @@ fn install_and_restart(new_exe: &Path) -> Result<(), String> {
 
 /// Startup work for the updater: removes the leftover `.old` file from the
 /// last update and, when started by an update, waits for the old process to
-/// exit so the single-instance check passes.
-pub fn prepare_startup() {
+/// exit so the single-instance check passes. Returns the version tag passed
+/// with `--updated` when this launch came from an update.
+pub fn prepare_startup() -> Option<String> {
     if let Ok(current) = std::env::current_exe() {
         let _ = std::fs::remove_file(old_exe_path(&current));
     }
@@ -578,6 +639,11 @@ pub fn prepare_startup() {
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
     }
+    args.iter()
+        .position(|a| a == "--updated")
+        .and_then(|pos| args.get(pos + 1))
+        .map(|tag| tag.trim().to_string())
+        .filter(|tag| !tag.is_empty())
 }
 
 #[cfg(test)]

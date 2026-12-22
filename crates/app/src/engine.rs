@@ -576,6 +576,17 @@ impl Drop for CaptureSession {
         if let Some(handle) = self.mixer_thread.take() {
             let _ = handle.join();
         }
+        trim_working_set();
+    }
+}
+
+/// Returns unused committed/freed pages back to Windows so Task Manager does
+/// not stay pinned at a transient spike after saving a clip or ending capture.
+fn trim_working_set() {
+    use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    unsafe {
+        let _ = K32EmptyWorkingSet(GetCurrentProcess());
     }
 }
 
@@ -1189,36 +1200,42 @@ fn flush_clip(
     let last_clip_thread = last_clip.clone();
     let spawned = std::thread::Builder::new()
         .name("ringclip-flush".into())
-        .spawn(move || match mux_snapshot(&path, &snapshot, video_meta, &metas) {
-            Ok(summary) => {
-                if let Ok(mut slot) = last_clip_thread.lock() {
-                    *slot = Some(path.clone());
+        .spawn(move || {
+            let res = mux_snapshot(&path, &snapshot, video_meta, &metas);
+            // Release snapshot Arcs before trimming freed pages back to Windows.
+            drop(snapshot);
+            trim_working_set();
+            match res {
+                Ok(summary) => {
+                    if let Ok(mut slot) = last_clip_thread.lock() {
+                        *slot = Some(path.clone());
+                    }
+                    tracing::info!(
+                        path = %path.display(),
+                        bytes = summary.bytes,
+                        duration_ms = summary.movie_duration_ms,
+                        video = summary.video_samples,
+                        audio = summary.audio_samples,
+                        "clip saved"
+                    );
+                    let file_label = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.display().to_string());
+                    notifier_thread.notify(
+                        NoticeKind::Info,
+                        "Clip saved",
+                        &format!(
+                            "{file_label} ({:.1} s, {:.1} MB)",
+                            summary.movie_duration_ms as f64 / 1000.0,
+                            summary.bytes as f64 / 1_048_576.0
+                        ),
+                    );
                 }
-                tracing::info!(
-                    path = %path.display(),
-                    bytes = summary.bytes,
-                    duration_ms = summary.movie_duration_ms,
-                    video = summary.video_samples,
-                    audio = summary.audio_samples,
-                    "clip saved"
-                );
-                let file_label = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.display().to_string());
-                notifier_thread.notify(
-                    NoticeKind::Info,
-                    "Clip saved",
-                    &format!(
-                        "{file_label} ({:.1} s, {:.1} MB)",
-                        summary.movie_duration_ms as f64 / 1000.0,
-                        summary.bytes as f64 / 1_048_576.0
-                    ),
-                );
-            }
-            Err(e) => {
-                tracing::error!(path = %path.display(), error = %e, "clip save failed");
-                notifier_thread.notify(NoticeKind::Error, "Clip not saved", &e);
+                Err(e) => {
+                    tracing::error!(path = %path.display(), error = %e, "clip save failed");
+                    notifier_thread.notify(NoticeKind::Error, "Clip not saved", &e);
+                }
             }
         });
     if let Err(e) = spawned {

@@ -99,7 +99,9 @@ pub fn for_each_length_prefixed_nal<'a>(data: &'a [u8], mut visit: impl FnMut(&'
     }
 }
 
-fn for_each_nal<'a>(data: &'a [u8], visit: impl FnMut(&'a [u8]) -> bool) {
+/// Visits every NAL unit (Annex-B or 4-byte length-prefixed) with zero allocations.
+/// Stops early when `visit` returns `false`.
+pub fn for_each_nal<'a>(data: &'a [u8], visit: impl FnMut(&'a [u8]) -> bool) {
     match detect_format(data) {
         NalFormat::AnnexB => for_each_annex_b_nal(data, visit),
         NalFormat::LengthPrefixed => for_each_length_prefixed_nal(data, visit),

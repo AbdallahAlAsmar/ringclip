@@ -122,7 +122,7 @@ pub fn write_mp4(
     audio: &[AudioTrack<'_>],
 ) -> Result<MuxSummary, MuxError> {
     let file = File::create(path)?;
-    let mut writer = BufWriter::with_capacity(1 << 20, file);
+    let mut writer = BufWriter::with_capacity(256 * 1024, file);
     let summary = mux_to_writer(&mut writer, video, audio)?;
     writer.flush()?;
     Ok(summary)
@@ -141,21 +141,22 @@ pub fn mux_to_writer<W: Write>(
     if mdat_size > u32::MAX as u64 || ftag.len() as u64 + mdat_size > u32::MAX as u64 {
         return Err(MuxError::TooLarge(mdat_size));
     }
-    // First pass: build moov with placeholder offsets to learn its size.
-    let moov_dummy = plan.moov(&ftag, 0);
-    let moov_and_ftyp = ftag.len() as u64 + moov_dummy.len() as u64;
+    // First pass: measure moov with placeholder offsets and drop immediately.
+    let moov_len = plan.moov(&ftag, 0).len() as u64;
+    let moov_and_ftyp = ftag.len() as u64 + moov_len;
     // File layout: ftyp | moov | mdat(header + payload)
     let video_payload_start = moov_and_ftyp + 8;
     let moov = plan.moov(&ftag, video_payload_start);
-    if moov.len() != moov_dummy.len() {
+    if moov.len() as u64 != moov_len {
         return Err(invalid("internal error: moov size changed between passes"));
     }
 
     out.write_all(&ftag)?;
     out.write_all(&moov)?;
-    let mut mdat_header = Vec::with_capacity(8);
-    mdat_header.extend_from_slice(&(mdat_size as u32).to_be_bytes());
-    mdat_header.extend_from_slice(b"mdat");
+    drop(moov);
+    let mut mdat_header = [0u8; 8];
+    mdat_header[0..4].copy_from_slice(&(mdat_size as u32).to_be_bytes());
+    mdat_header[4..8].copy_from_slice(b"mdat");
     out.write_all(&mdat_header)?;
 
     // Payload: each track's samples in order. Video NAL units are written as
@@ -165,20 +166,41 @@ pub fn mux_to_writer<W: Write>(
     for track in &plan.tracks {
         match &track.kind {
             PreparedKind::Video { .. } => {
-                for sample in &track.samples {
-                    for nal in nalu::split_nals(&sample.data) {
-                        let len = u32::try_from(nal.len())
-                            .map_err(|_| invalid("NAL unit longer than 4 GiB"))?;
-                        out.write_all(&len.to_be_bytes())?;
-                        out.write_all(nal)?;
+                for sample in video.samples {
+                    let mut write_err: Option<MuxError> = None;
+                    nalu::for_each_nal(&sample.data, |nal| {
+                        let len = match u32::try_from(nal.len()) {
+                            Ok(n) => n,
+                            Err(_) => {
+                                write_err = Some(invalid("NAL unit longer than 4 GiB"));
+                                return false;
+                            }
+                        };
+                        if let Err(e) = out
+                            .write_all(&len.to_be_bytes())
+                            .and_then(|()| out.write_all(nal))
+                        {
+                            write_err = Some(e.into());
+                            return false;
+                        }
                         written += 4 + nal.len() as u64;
+                        true
+                    });
+                    if let Some(err) = write_err {
+                        return Err(err);
                     }
                 }
             }
-            PreparedKind::Audio { .. } => {
-                for sample in &track.samples {
-                    out.write_all(&sample.data)?;
-                    written += sample.data.len() as u64;
+            PreparedKind::Audio {
+                source_index,
+                sample_indices,
+                ..
+            } => {
+                let src = audio[*source_index].samples;
+                for &idx in sample_indices {
+                    let data = &src[idx].data;
+                    out.write_all(data)?;
+                    written += data.len() as u64;
                 }
             }
         }
@@ -225,7 +247,6 @@ struct PreparedTrack {
     edit_delay_ms: u32,
     /// Media part of the edit list in movie timescale units (audio only).
     media_movie_duration: u32,
-    samples: Vec<SampleRef>,
 }
 
 enum PreparedKind {
@@ -241,6 +262,8 @@ enum PreparedKind {
         asc: Vec<u8>,
         avg_bitrate: u32,
         name: Option<String>,
+        source_index: usize,
+        sample_indices: Vec<usize>,
     },
 }
 
@@ -306,37 +329,33 @@ impl Plan {
             if sample.data.is_empty() {
                 return Err(invalid(format!("video sample {idx} is empty")));
             }
-            let nals = nalu::split_nals(&sample.data);
-            if nals.is_empty() {
-                return Err(invalid(format!("video sample {idx} has no NAL units")));
-            }
+            let mut nal_count = 0usize;
             let mut size = 0u64;
             let mut is_key = false;
-            for nal in &nals {
+            nalu::for_each_nal(&sample.data, |nal| {
+                nal_count += 1;
                 size += 4 + nal.len() as u64;
                 match nalu::nal_unit_type(nal, hevc) {
-                    Some(t) if hevc => {
-                        match t {
-                            HEVC_VPS => {
-                                if vps.is_none() {
-                                    vps = Some(nal.to_vec());
-                                }
+                    Some(t) if hevc => match t {
+                        HEVC_VPS => {
+                            if vps.is_none() {
+                                vps = Some(nal.to_vec());
                             }
-                            HEVC_SPS => {
-                                if sps.is_none() {
-                                    sps = Some(nal.to_vec());
-                                }
-                            }
-                            HEVC_PPS => {
-                                if pps.is_none() {
-                                    pps = Some(nal.to_vec());
-                                }
-                            }
-                            // IDR_W_RADL, IDR_N_LP, and other IRAP pictures.
-                            16..=21 => is_key = true,
-                            _ => {}
                         }
-                    }
+                        HEVC_SPS => {
+                            if sps.is_none() {
+                                sps = Some(nal.to_vec());
+                            }
+                        }
+                        HEVC_PPS => {
+                            if pps.is_none() {
+                                pps = Some(nal.to_vec());
+                            }
+                        }
+                        // IDR_W_RADL, IDR_N_LP, and other IRAP pictures.
+                        16..=21 => is_key = true,
+                        _ => {}
+                    },
                     Some(t) => match t {
                         H264_SPS => {
                             if sps.is_none() {
@@ -353,6 +372,10 @@ impl Plan {
                     },
                     None => {}
                 }
+                true
+            });
+            if nal_count == 0 {
+                return Err(invalid(format!("video sample {idx} has no NAL units")));
             }
             let size = u32::try_from(size).map_err(|_| invalid("video access unit too large"))?;
             if sample.keyframe {
@@ -440,7 +463,6 @@ impl Plan {
             movie_duration,
             edit_delay_ms: 0,
             media_movie_duration: movie_duration,
-            samples: video.samples.to_vec(),
         });
         let mut movie_duration_ms = movie_duration as u64;
 
@@ -461,7 +483,7 @@ impl Plan {
             }
             let rate = atrack.sample_rate as u64;
             struct AudioSample {
-                sample: SampleRef,
+                index: usize,
                 size: u32,
                 tick: u64,
             }
@@ -501,7 +523,7 @@ impl Plan {
                     }
                 }
                 prepared.push(AudioSample {
-                    sample: sample.clone(),
+                    index: idx,
                     size,
                     tick,
                 });
@@ -563,6 +585,8 @@ impl Plan {
                         .name
                         .map(|s| s.trim().replace('\0', ""))
                         .filter(|s| !s.is_empty()),
+                    source_index: ai,
+                    sample_indices: prepared.into_iter().map(|p| p.index).collect(),
                 },
                 track_id: (tracks.len() + 1) as u32,
                 timescale: atrack.sample_rate,
@@ -575,7 +599,6 @@ impl Plan {
                 movie_duration: movie_dur,
                 edit_delay_ms,
                 media_movie_duration: media_movie_dur,
-                samples: prepared.into_iter().map(|p| p.sample).collect(),
             });
         }
 
@@ -746,7 +769,7 @@ impl Plan {
         b.extend_from_slice(&full_atom(b"stsd", 0, 0, &stsd_body));
 
         // stts
-        let mut stts_body = Vec::new();
+        let mut stts_body = Vec::with_capacity(4 + track.stts.len() * 8);
         stts_body.extend_from_slice(&(track.stts.len() as u32).to_be_bytes());
         for &(count, delta) in &track.stts {
             stts_body.extend_from_slice(&count.to_be_bytes());
@@ -756,7 +779,7 @@ impl Plan {
 
         // stss (video only)
         if matches!(track.kind, PreparedKind::Video { .. }) {
-            let mut stss_body = Vec::new();
+            let mut stss_body = Vec::with_capacity(4 + track.sync_samples.len() * 4);
             stss_body.extend_from_slice(&(track.sync_samples.len() as u32).to_be_bytes());
             for &n in &track.sync_samples {
                 stss_body.extend_from_slice(&n.to_be_bytes());
@@ -765,7 +788,7 @@ impl Plan {
         }
 
         // stsc: one sample per chunk
-        let mut stsc_body = Vec::new();
+        let mut stsc_body = Vec::with_capacity(16);
         stsc_body.extend_from_slice(&1u32.to_be_bytes());
         stsc_body.extend_from_slice(&1u32.to_be_bytes()); // first_chunk
         stsc_body.extend_from_slice(&1u32.to_be_bytes()); // samples_per_chunk
@@ -773,7 +796,7 @@ impl Plan {
         b.extend_from_slice(&full_atom(b"stsc", 0, 0, &stsc_body));
 
         // stsz
-        let mut stsz_body = Vec::new();
+        let mut stsz_body = Vec::with_capacity(8 + track.sizes.len() * 4);
         stsz_body.extend_from_slice(&0u32.to_be_bytes()); // sample_size = 0 (variable)
         stsz_body.extend_from_slice(&(track.sizes.len() as u32).to_be_bytes());
         for &s in &track.sizes {
@@ -782,7 +805,7 @@ impl Plan {
         b.extend_from_slice(&full_atom(b"stsz", 0, 0, &stsz_body));
 
         // stco
-        let mut stco_body = Vec::new();
+        let mut stco_body = Vec::with_capacity(4 + track.rel_offsets.len() * 4);
         stco_body.extend_from_slice(&(track.rel_offsets.len() as u32).to_be_bytes());
         for &rel in &track.rel_offsets {
             let off = payload_base + rel;

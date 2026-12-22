@@ -134,7 +134,7 @@ fn open_path(path: &Path) {
 
 fn run_tray() {
     init_logging();
-    update::prepare_startup();
+    let updated_to = update::prepare_startup();
     let _guard = match single_instance_guard() {
         Some(guard) => guard,
         None => {
@@ -296,6 +296,17 @@ fn run_tray() {
     let _ = notifier_cell.set(notifier.clone());
     notifier.set_status("ringclip - ready");
 
+    // Confirm to the user that the update finished and the new version runs.
+    if let Some(tag) = &updated_to {
+        let version = tag.trim_start_matches(['v', 'V']);
+        tracing::info!(version, "started after an update");
+        notifier.notify(
+            NoticeKind::Info,
+            "ringclip updated",
+            &format!("You are now running version {version}."),
+        );
+    }
+
     // Engine thread.
     let engine_handle = engine::spawn(
         config.clone(),
@@ -325,8 +336,9 @@ fn run_tray() {
     }
 
     // Automatic update check on startup, when a GitHub repository is set.
+    // Skip it right after an update, because the new version is the latest.
     let update_repo = update::update_repo(&config.update_repo);
-    if !update_repo.is_empty() {
+    if !update_repo.is_empty() && updated_to.is_none() {
         tracing::info!(repo = %update_repo, "checking for updates");
         update::spawn_check(update_repo, false, notifier.clone(), tx.clone());
     }

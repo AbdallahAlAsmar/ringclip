@@ -104,6 +104,9 @@ const WM_APP_NOTIFY: u32 = 0x8000 + 2;
 const WM_APP_STATUS: u32 = 0x8000 + 3;
 /// `WM_APP + 4`: open the settings window (sent by a second app start).
 const WM_APP_ACTIVATE: u32 = 0x8000 + 4;
+/// `WM_APP + 6`: update a sticky progress toast (lparam = `Box<ProgressNotice>`).
+/// (`WM_APP + 5` is the hotkey hook message in `hotkey_hook`.)
+const WM_APP_PROGRESS: u32 = 0x8000 + 6;
 const TRAY_CLASS: PCWSTR = w!("RingClipTrayWindow");
 const TRAY_UID: u32 = 1;
 const HOTKEY_ID: i32 = 0x5243;
@@ -118,11 +121,18 @@ const MENU_ADMIN: usize = 1007;
 const MENU_RECORD: usize = 1008;
 const HOTKEY_DEDUP: Duration = Duration::from_millis(250);
 
-/// Maximum number of `WM_APP_NOTIFY` payloads that can be queued.
 struct Notice {
     kind: NoticeKind,
     title: String,
     body: String,
+}
+
+/// Sticky progress toast payload. `clear` hides the current progress toast.
+struct ProgressNotice {
+    title: String,
+    body: String,
+    fraction: Option<f32>,
+    clear: bool,
 }
 
 /// Thread-safe handle used by worker threads to talk to the UI.
@@ -155,6 +165,44 @@ impl Notifier {
             // Window is gone; reclaim the payload.
             unsafe {
                 drop(Box::from_raw(ptr as *mut Notice));
+            }
+        }
+    }
+
+    /// Shows or updates a sticky progress toast. `fraction` is 0.0..=1.0 for
+    /// a real progress bar, or `None` for an animated bar.
+    pub fn progress(&self, title: &str, body: &str, fraction: Option<f32>) {
+        self.post_progress(ProgressNotice {
+            title: title.to_string(),
+            body: body.to_string(),
+            fraction,
+            clear: false,
+        });
+    }
+
+    /// Hides the progress toast if it is shown.
+    pub fn clear_progress(&self) {
+        self.post_progress(ProgressNotice {
+            title: String::new(),
+            body: String::new(),
+            fraction: None,
+            clear: true,
+        });
+    }
+
+    fn post_progress(&self, notice: ProgressNotice) {
+        let ptr = Box::into_raw(Box::new(notice)) as isize;
+        let res = unsafe {
+            PostMessageW(
+                Some(HWND(self.hwnd as *mut _)),
+                WM_APP_PROGRESS,
+                WPARAM(0),
+                LPARAM(ptr),
+            )
+        };
+        if res.is_err() {
+            unsafe {
+                drop(Box::from_raw(ptr as *mut ProgressNotice));
             }
         }
     }
@@ -802,6 +850,18 @@ unsafe extern "system" fn tray_proc(
             }
             WM_APP_ACTIVATE => {
                 dispatch_action(hwnd, MenuAction::OpenSettings);
+                LRESULT(0)
+            }
+            WM_APP_PROGRESS => {
+                let ptr = lparam.0 as *mut ProgressNotice;
+                if !ptr.is_null() {
+                    let notice = Box::from_raw(ptr);
+                    if notice.clear {
+                        overlay::clear_progress();
+                    } else {
+                        overlay::show_progress(&notice.title, &notice.body, notice.fraction);
+                    }
+                }
                 LRESULT(0)
             }
             WM_CLOSE => {
