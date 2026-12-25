@@ -584,6 +584,13 @@ impl HardwareVideoEncoder {
                     if !self.out.provides_samples {
                         self.reusable_out_sample = sample;
                     }
+                    // The MFT wants input before it can produce this output.
+                    // Clear the queued-output count, otherwise the next submit
+                    // waits for an input event that never comes and the
+                    // encoder looks hung ("did not respond in time").
+                    if self.events.is_some() {
+                        self.have_output = 0;
+                    }
                     break;
                 }
                 Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {

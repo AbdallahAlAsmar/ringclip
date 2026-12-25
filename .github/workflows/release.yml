@@ -21,8 +21,16 @@ jobs:
           # Baked into the exe so auto-update points at this repository.
           RINGCLIP_UPDATE_REPO: ${{ github.repository }}
         run: cargo build --release
+      - name: Hash
+        id: hash
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash target/release/ringclip.exe -Algorithm SHA256).Hash.ToLower()
+          "sha256=$hash" >> $env:GITHUB_OUTPUT
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
           files: target/release/ringclip.exe
           generate_release_notes: true
+          append_body: |
+            **SHA-256 of `ringclip.exe`:** `${{ steps.hash.outputs.sha256 }}`

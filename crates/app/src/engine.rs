@@ -454,12 +454,12 @@ impl CaptureSession {
             Ok(Grab::NewFrame) => true,
             Ok(Grab::NoChange) => false,
             Err(CaptureError::AccessLost(msg)) => {
-                tracing::warn!(error = %msg, "duplication lost; trying to rebuild");
-                self.capture
-                    .rebuild_duplication()
-                    .map_err(|e| TickError::Interrupted(format!("desktop duplication lost ({e})")))?;
+                // grab() already rebuilt the duplication once and gave up after
+                // repeated failures; the engine restarts the session shortly.
                 self.last_nv12 = None;
-                true
+                return Err(TickError::Interrupted(format!(
+                    "desktop duplication lost ({msg})"
+                )));
             }
             Err(e) => return Err(TickError::Interrupted(e.to_string())),
         };
@@ -1271,6 +1271,8 @@ struct Engine {
     last_start_notice: Option<(String, Instant)>,
     /// Cooldown for the elevated-game UIPI warning toast.
     last_elevated_notice: Option<(String, Instant)>,
+    /// Cooldown for the capture-interrupted warning while auto-restarting.
+    last_interrupt_notice: Option<Instant>,
     /// True while a manual screen recording is running.
     manual_recording: bool,
 }
@@ -1291,6 +1293,7 @@ fn engine_main(
         current_game: None,
         last_start_notice: None,
         last_elevated_notice: None,
+        last_interrupt_notice: None,
         manual_recording: false,
     };
     engine.run();
@@ -1436,7 +1439,9 @@ impl Engine {
         let game_pid = game.as_ref().map(|g| g.pid);
         let mut switch_mode = false;
         let mut restarted = false;
+        let mut restart_delay_ms: u64 = 300;
         loop {
+            let session_started = Instant::now();
             let cfg = self.config.clone();
             let mut session = match CaptureSession::start(&cfg, Some(self.notifier.clone()), game_pid) {
                 Ok(s) => s,
@@ -1622,6 +1627,28 @@ impl Engine {
                     }
                     Err(TickError::Interrupted(reason)) => {
                         tracing::warn!(error = %reason, "capture interrupted");
+                        let still_wanted = self.config.capture_desktop
+                            || self.manual_recording
+                            || (self.config.auto_detect_games && self.current_game.is_some());
+                        if still_wanted {
+                            // Restart automatically: a short capture or encoder
+                            // fault must not leave the game open with no
+                            // replay buffer. Warn at most once per 30 seconds.
+                            let notify = self
+                                .last_interrupt_notice
+                                .map(|at| at.elapsed() >= Duration::from_secs(30))
+                                .unwrap_or(true);
+                            if notify {
+                                self.notifier.notify(
+                                    NoticeKind::Warning,
+                                    "Capture interrupted",
+                                    &format!("{reason}. Restarting the replay buffer."),
+                                );
+                                self.last_interrupt_notice = Some(Instant::now());
+                            }
+                            restart = Some(reason);
+                            break 'session;
+                        }
                         self.notifier.notify(
                             NoticeKind::Warning,
                             "Capture interrupted",
@@ -1642,7 +1669,15 @@ impl Engine {
                 self.notifier
                     .set_status(&format!("ringclip - restarting capture ({reason})"));
                 restarted = true;
-                std::thread::sleep(Duration::from_millis(300));
+                // Back off when sessions fail right away; reset the delay
+                // after a session that ran for a while.
+                if session_started.elapsed() < Duration::from_secs(5) {
+                    std::thread::sleep(Duration::from_millis(restart_delay_ms));
+                    restart_delay_ms = (restart_delay_ms * 2).min(3_000);
+                } else {
+                    restart_delay_ms = 300;
+                    std::thread::sleep(Duration::from_millis(300));
+                }
                 continue;
             }
             return if switch_mode {

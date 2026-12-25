@@ -30,15 +30,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 /// `WM_APP + 5`: hotkey detected by the low-level keyboard hook or raw input.
-/// `wparam` is 1 for the clip hotkey and 2 for the recording hotkey.
+/// `wparam` is 1 for the clip hotkey, 2 for the recording hotkey and 3 for the
+/// clip menu hotkey.
 pub(crate) const WM_APP_HOOK_HOTKEY: u32 = 0x8000 + 5;
 
-/// Number of global hotkeys: slot 0 = save clip, slot 1 = start/stop recording.
-pub(crate) const HOTKEY_SLOTS: usize = 2;
+/// Number of global hotkeys: slot 0 = save clip, slot 1 = start/stop recording,
+/// slot 2 = clip menu.
+pub(crate) const HOTKEY_SLOTS: usize = 3;
 
 static TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
-static ACTIVE_HOTKEYS: [AtomicU64; HOTKEY_SLOTS] = [AtomicU64::new(0), AtomicU64::new(0)];
-static KEY_DOWN: [AtomicBool; HOTKEY_SLOTS] = [AtomicBool::new(false), AtomicBool::new(false)];
+static ACTIVE_HOTKEYS: [AtomicU64; HOTKEY_SLOTS] =
+    [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+static KEY_DOWN: [AtomicBool; HOTKEY_SLOTS] =
+    [AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false)];
 static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 
 fn pack(hk: Hotkey) -> u64 {
@@ -50,9 +54,14 @@ pub(crate) struct HotkeyHook {
 }
 
 impl HotkeyHook {
-    pub(crate) fn start(hwnd: HWND, clip: Option<Hotkey>, record: Option<Hotkey>) -> Self {
+    pub(crate) fn start(
+        hwnd: HWND,
+        clip: Option<Hotkey>,
+        record: Option<Hotkey>,
+        menu: Option<Hotkey>,
+    ) -> Self {
         TARGET_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
-        set_hotkeys(clip, record);
+        set_hotkeys(clip, record, menu);
         let thread = std::thread::Builder::new()
             .name("ringclip-hotkey".into())
             .spawn(hook_thread)
@@ -64,8 +73,13 @@ impl HotkeyHook {
         Self { thread }
     }
 
-    pub(crate) fn set_hotkeys(&self, clip: Option<Hotkey>, record: Option<Hotkey>) {
-        set_hotkeys(clip, record);
+    pub(crate) fn set_hotkeys(
+        &self,
+        clip: Option<Hotkey>,
+        record: Option<Hotkey>,
+        menu: Option<Hotkey>,
+    ) {
+        set_hotkeys(clip, record, menu);
     }
 
     pub(crate) fn stop(&mut self) {
@@ -92,19 +106,20 @@ impl Drop for HotkeyHook {
     }
 }
 
-fn set_hotkeys(clip: Option<Hotkey>, record: Option<Hotkey>) {
+fn set_hotkeys(clip: Option<Hotkey>, record: Option<Hotkey>, menu: Option<Hotkey>) {
     ACTIVE_HOTKEYS[0].store(clip.map(pack).unwrap_or(0), Ordering::SeqCst);
     ACTIVE_HOTKEYS[1].store(record.map(pack).unwrap_or(0), Ordering::SeqCst);
-    for slot in 0..HOTKEY_SLOTS {
-        KEY_DOWN[slot].store(false, Ordering::SeqCst);
+    ACTIVE_HOTKEYS[2].store(menu.map(pack).unwrap_or(0), Ordering::SeqCst);
+    for latch in &KEY_DOWN {
+        latch.store(false, Ordering::SeqCst);
     }
 }
 
 /// Matches one key event against the configured hotkeys.
 ///
-/// Returns `Some(1)` for the save-clip hotkey and `Some(2)` for the
-/// start/stop recording hotkey on a fresh key press. Key releases clear the
-/// pressed latch so the next press fires again.
+/// Returns `Some(1)` for the save-clip hotkey, `Some(2)` for the start/stop
+/// recording hotkey and `Some(3)` for the clip menu hotkey on a fresh key
+/// press. Key releases clear the pressed latch so the next press fires again.
 pub(crate) unsafe fn key_event(vk: u32, down: bool, alt_flag: bool) -> Option<u32> {
     let modifiers = unsafe { current_modifiers(alt_flag) };
     let mut fired = None;
@@ -200,6 +215,10 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
             let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
             let up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
             if down || up {
+                // Esc closes the non-activating clip menu (it never has focus).
+                if down && kb.vkCode == 0x1B && crate::panel::is_open() {
+                    crate::panel::request_close();
+                }
                 let alt_flag = kb.flags.0 & LLKHF_ALTDOWN.0 != 0;
                 if let Some(slot) = key_event(kb.vkCode, down, alt_flag) {
                     post_match(slot);

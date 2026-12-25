@@ -8,6 +8,7 @@
 //! `winmm.dll!PlaySoundW` (so the user still gets immediate feedback even in
 //! exclusive fullscreen games).
 
+use crate::brand::{self, Face};
 use crate::{NoticeKind, pcwstr, register_class, wide};
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -15,20 +16,18 @@ use std::sync::{Once, OnceLock};
 use std::time::Instant;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontIndirectW, CreateRoundRectRgn, CreateSolidBrush, DEFAULT_GUI_FONT,
-    DT_CALCRECT, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_WORDBREAK,
-    DeleteObject, DrawTextW, EndPaint, FillRect, FillRgn, GetStockObject, HGDIOBJ, InvalidateRect,
-    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT, SelectObject, SetBkMode,
-    SetTextColor, SetWindowRgn, TRANSPARENT, GetMonitorInfoW,
+    BeginPaint, CreateRoundRectRgn, DEFAULT_GUI_FONT, DT_CALCRECT, DT_END_ELLIPSIS, DT_LEFT,
+    DT_NOPREFIX, DT_SINGLELINE, DT_WORDBREAK, DeleteObject, DrawTextW, EndPaint, GetStockObject,
+    HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT,
+    SelectObject, SetWindowRgn, GetMonitorInfoW,
 };
 use windows::Win32::System::LibraryLoader::{
     GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetForegroundWindow, HWND_TOPMOST,
-    KillTimer, MA_NOACTIVATE, NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-    SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW,
+    KillTimer, MA_NOACTIVATE, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     WM_MOUSEACTIVATE, WM_NCHITTEST, WM_PAINT, WM_TIMER, HTTRANSPARENT, LWA_ALPHA,
 };
@@ -39,17 +38,21 @@ const TIMER_ANIM: usize = 1;
 const ANIM_INTERVAL_MS: u32 = 16;
 const MARGIN_PX: i32 = 24;
 const MAX_WIDTH: i32 = 420;
-const MIN_WIDTH: i32 = 250;
+const MIN_WIDTH: i32 = 260;
 const PAD_X: i32 = 16;
 const PAD_Y: i32 = 12;
-const ACCENT_X: i32 = 6;
-const ACCENT_W: i32 = 4;
-const TEXT_LEFT: i32 = 20;
-const LINE_GAP: i32 = 3;
-const CORNER_RADIUS: i32 = 14;
-const BAR_H: i32 = 6;
+const ACCENT_X: i32 = 10;
+const ACCENT_W: i32 = 3;
+const TEXT_LEFT: i32 = 22;
+const LABEL_H: i32 = 12;
+const LABEL_GAP: i32 = 2;
+const LABEL_TRACKING: i32 = 2;
+const LINE_GAP: i32 = 2;
+/// Corner ellipse diameter passed to `CreateRoundRectRgn` (4 px radius).
+const CORNER_RADIUS: i32 = 8;
+const BAR_H: i32 = 5;
 const BAR_GAP: i32 = 8;
-const TARGET_ALPHA: f32 = 236.0;
+const TARGET_ALPHA: f32 = 240.0;
 const FADE_IN_SECS: f32 = 0.12;
 const FADE_OUT_SECS: f32 = 0.30;
 
@@ -69,6 +72,7 @@ enum Bar {
 
 struct ToastState {
     hwnd: HWND,
+    label_font: isize,
     title_font: isize,
     body_font: isize,
     kind: NoticeKind,
@@ -238,11 +242,10 @@ pub(crate) fn destroy() {
             unsafe {
                 let _ = KillTimer(Some(state.hwnd), TIMER_ANIM);
                 let _ = DestroyWindow(state.hwnd);
-                if state.title_font != 0 {
-                    let _ = DeleteObject(HGDIOBJ(state.title_font as *mut _));
-                }
-                if state.body_font != 0 {
-                    let _ = DeleteObject(HGDIOBJ(state.body_font as *mut _));
+                for font in [state.label_font, state.title_font, state.body_font] {
+                    if font != 0 {
+                        let _ = DeleteObject(HGDIOBJ(font as *mut _));
+                    }
                 }
             }
         }
@@ -275,9 +278,10 @@ fn create_overlay() -> Option<ToastState> {
             e
         })
         .ok()?;
-        let (title_font, body_font) = create_fonts();
+        let (label_font, title_font, body_font) = create_fonts();
         Some(ToastState {
             hwnd,
+            label_font,
             title_font,
             body_font,
             kind: NoticeKind::Info,
@@ -297,38 +301,21 @@ fn create_overlay() -> Option<ToastState> {
     }
 }
 
-unsafe fn create_fonts() -> (isize, isize) {
+unsafe fn create_fonts() -> (isize, isize, isize) {
     unsafe {
-        let mut ncm = NONCLIENTMETRICSW {
-            cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32,
-            ..Default::default()
-        };
-        if SystemParametersInfoW(
-            SPI_GETNONCLIENTMETRICS,
-            ncm.cbSize,
-            Some(&mut ncm as *mut _ as *mut _),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        (
+            brand::font(Face::SemiBold, 10),
+            brand::font(Face::SemiBold, 14),
+            brand::font(Face::Regular, 12),
         )
-        .is_err()
-        {
-            return (0, 0);
-        }
-        let mut body_lf = ncm.lfMessageFont;
-        body_lf.lfHeight = if body_lf.lfHeight < 0 {
-            (body_lf.lfHeight - 1).min(-12)
-        } else {
-            13
-        };
-        let mut title_lf = body_lf;
-        title_lf.lfWeight = 600;
-        title_lf.lfHeight = if title_lf.lfHeight < 0 {
-            title_lf.lfHeight - 1
-        } else {
-            14
-        };
-        let title_font = CreateFontIndirectW(&title_lf).0 as isize;
-        let body_font = CreateFontIndirectW(&body_lf).0 as isize;
-        (title_font, body_font)
+    }
+}
+
+fn kind_label(kind: NoticeKind) -> &'static str {
+    match kind {
+        NoticeKind::Info => "RINGCLIP",
+        NoticeKind::Warning => "WARNING",
+        NoticeKind::Error => "ERROR",
     }
 }
 
@@ -336,9 +323,12 @@ fn measure_toast(state: &ToastState) -> (i32, i32, i32) {
     unsafe {
         let dc = windows::Win32::Graphics::Gdi::GetDC(Some(state.hwnd));
         if dc.0.is_null() {
-            return (MIN_WIDTH, 64, 20);
+            return (MIN_WIDTH, 76, 18);
         }
         let max_text_w = MAX_WIDTH - TEXT_LEFT - PAD_X;
+        let label = kind_label(state.kind);
+        let (label_px, _) = brand::text_extent(dc, label, font_or_default(state.label_font));
+        let label_w = label_px + label.chars().count() as i32 * LABEL_TRACKING;
         let title_h_font = font_or_default(state.title_font);
         let body_h_font = font_or_default(state.body_font);
 
@@ -385,18 +375,16 @@ fn measure_toast(state: &ToastState) -> (i32, i32, i32) {
         SelectObject(dc, old);
         let _ = windows::Win32::Graphics::Gdi::ReleaseDC(Some(state.hwnd), dc);
 
-        let width = (TEXT_LEFT + title_text_w.max(body_text_w) + PAD_X).clamp(MIN_WIDTH, MAX_WIDTH);
-        let content_h = if body_h > 0 {
-            title_h + LINE_GAP + body_h
-        } else {
-            title_h
-        };
-        let content_h = if matches!(state.bar, Bar::None) {
-            content_h
-        } else {
-            content_h + BAR_GAP + BAR_H
-        };
-        let height = (PAD_Y * 2 + content_h).max(48);
+        let width =
+            (TEXT_LEFT + title_text_w.max(body_text_w).max(label_w) + PAD_X).clamp(MIN_WIDTH, MAX_WIDTH);
+        let mut content_h = LABEL_H + LABEL_GAP + title_h;
+        if body_h > 0 {
+            content_h += LINE_GAP + body_h;
+        }
+        if !matches!(state.bar, Bar::None) {
+            content_h += BAR_GAP + BAR_H;
+        }
+        let height = (PAD_Y * 2 + content_h).max(56);
         (width, height, title_h)
     }
 }
@@ -426,12 +414,13 @@ fn top_right_on_active_monitor(width: i32) -> (i32, i32) {
     }
 }
 
+/// Brand signal color for the toast kind. Vermilion is the ringclip signal;
+/// warnings use Paper so they read differently at a glance.
 fn accent_color(kind: NoticeKind) -> u32 {
-    // Win32 COLORREF is 0x00BBGGRR.
     match kind {
-        NoticeKind::Info => 0x00F8_BD38,    // #38BDF8 sky blue
-        NoticeKind::Warning => 0x000B_9EF5, // #F59E0B amber
-        NoticeKind::Error => 0x0044_44EF,   // #EF4444 red
+        NoticeKind::Info => brand::VERMILION,
+        NoticeKind::Warning => brand::PAPER,
+        NoticeKind::Error => brand::VERMILION,
     }
 }
 
@@ -446,73 +435,96 @@ unsafe fn paint_overlay(hwnd: HWND) {
             };
             let w = state.width;
             let h = state.height;
-            // Subtle outer border brush, then inner dark slate surface.
-            let border = CreateSolidBrush(COLORREF(0x0068_5042)); // #425068
-            let full_rc = RECT {
-                left: 0,
-                top: 0,
-                right: w,
-                bottom: h,
-            };
-            FillRect(dc, &full_rc, border);
-            let _ = DeleteObject(border.into());
+            // Graphite Line outline around a Deep Ink surface.
+            brand::fill_rect(
+                dc,
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: w,
+                    bottom: h,
+                },
+                brand::GRAPHITE,
+            );
+            brand::fill_round(
+                dc,
+                RECT {
+                    left: 1,
+                    top: 1,
+                    right: w - 1,
+                    bottom: h - 1,
+                },
+                brand::DEEP_INK,
+                (CORNER_RADIUS - 1) / 2,
+            );
 
-            let inner_rgn = CreateRoundRectRgn(1, 1, w, h, CORNER_RADIUS - 1, CORNER_RADIUS - 1);
-            let bg = CreateSolidBrush(COLORREF(0x0022_1814)); // #141822 dark slate
-            let _ = FillRgn(dc, inner_rgn, bg);
-            let _ = DeleteObject(bg.into());
-            let _ = DeleteObject(inner_rgn.into());
+            let accent = accent_color(state.kind);
+            // Square signal bar on the left edge.
+            brand::fill_rect(
+                dc,
+                RECT {
+                    left: ACCENT_X,
+                    top: PAD_Y + 1,
+                    right: ACCENT_X + ACCENT_W,
+                    bottom: h - PAD_Y - 1,
+                },
+                accent,
+            );
 
-            // Accent pill on the left side.
-            let accent_rgn = CreateRoundRectRgn(ACCENT_X, 11, ACCENT_X + ACCENT_W, h - 10, 4, 4);
-            let accent = CreateSolidBrush(COLORREF(accent_color(state.kind)));
-            let _ = FillRgn(dc, accent_rgn, accent);
-            let _ = DeleteObject(accent.into());
-            let _ = DeleteObject(accent_rgn.into());
-
-            let _ = SetBkMode(dc, TRANSPARENT);
-            let old = SelectObject(dc, font_or_default(state.title_font));
-            let _ = SetTextColor(dc, COLORREF(0x00FC_FAF8)); // #F8FAFC
-            let mut title_rc = RECT {
-                left: TEXT_LEFT,
-                top: PAD_Y,
-                right: w - PAD_X,
-                bottom: PAD_Y + state.title_h,
-            };
-            let mut title_w: Vec<u16> = state.title.encode_utf16().collect();
-            if !title_w.is_empty() {
-                DrawTextW(
-                    dc,
-                    &mut title_w,
-                    &mut title_rc,
-                    DT_SINGLELINE | DT_NOPREFIX | DT_LEFT | DT_END_ELLIPSIS,
-                );
-            }
+            const LINE: u32 = DT_SINGLELINE.0 | DT_NOPREFIX.0 | DT_LEFT.0 | DT_END_ELLIPSIS.0;
+            // Tracked eyebrow label (RINGCLIP / WARNING / ERROR).
+            brand::draw_text(
+                dc,
+                kind_label(state.kind),
+                RECT {
+                    left: TEXT_LEFT,
+                    top: PAD_Y,
+                    right: w - PAD_X,
+                    bottom: PAD_Y + LABEL_H,
+                },
+                font_or_default(state.label_font),
+                accent,
+                LINE,
+                LABEL_TRACKING,
+            );
+            let title_top = PAD_Y + LABEL_H + LABEL_GAP;
+            brand::draw_text(
+                dc,
+                &state.title,
+                RECT {
+                    left: TEXT_LEFT,
+                    top: title_top,
+                    right: w - PAD_X,
+                    bottom: title_top + state.title_h,
+                },
+                font_or_default(state.title_font),
+                brand::CHALK,
+                LINE,
+                0,
+            );
             let text_bottom = if matches!(state.bar, Bar::None) {
                 h - PAD_Y
             } else {
                 h - PAD_Y - BAR_GAP - BAR_H
             };
             if !state.body.is_empty() {
-                SelectObject(dc, font_or_default(state.body_font));
-                let _ = SetTextColor(dc, COLORREF(0x00E1_D5CB)); // #CBD5E1
-                let mut body_rc = RECT {
-                    left: TEXT_LEFT,
-                    top: title_rc.bottom + LINE_GAP,
-                    right: w - PAD_X,
-                    bottom: text_bottom,
-                };
-                let mut body_w: Vec<u16> = state.body.encode_utf16().collect();
-                DrawTextW(
+                brand::draw_text(
                     dc,
-                    &mut body_w,
-                    &mut body_rc,
-                    DT_WORDBREAK | DT_NOPREFIX | DT_LEFT | DT_END_ELLIPSIS,
+                    &state.body,
+                    RECT {
+                        left: TEXT_LEFT,
+                        top: title_top + state.title_h + LINE_GAP,
+                        right: w - PAD_X,
+                        bottom: text_bottom,
+                    },
+                    font_or_default(state.body_font),
+                    brand::MUTED,
+                    (DT_WORDBREAK | DT_NOPREFIX | DT_LEFT | DT_END_ELLIPSIS).0,
+                    0,
                 );
             }
-            SelectObject(dc, old);
 
-            // Progress bar track and fill.
+            // Progress bar: Graphite track, Vermilion fill, square ends.
             match state.bar {
                 Bar::None => {}
                 Bar::Indeterminate | Bar::Determinate(_) => {
@@ -520,11 +532,16 @@ unsafe fn paint_overlay(hwnd: HWND) {
                     let x1 = w - PAD_X;
                     let y0 = h - PAD_Y - BAR_H;
                     let y1 = y0 + BAR_H;
-                    let track_rgn = CreateRoundRectRgn(x0, y0, x1 + 1, y1 + 1, BAR_H, BAR_H);
-                    let track = CreateSolidBrush(COLORREF(0x0046_342A)); // #2A3446
-                    let _ = FillRgn(dc, track_rgn, track);
-                    let _ = DeleteObject(track.into());
-                    let _ = DeleteObject(track_rgn.into());
+                    brand::fill_rect(
+                        dc,
+                        RECT {
+                            left: x0,
+                            top: y0,
+                            right: x1,
+                            bottom: y1,
+                        },
+                        brand::GRAPHITE,
+                    );
                     let track_w = (x1 - x0).max(1);
                     let (fx0, fx1) = match state.bar {
                         Bar::Determinate(f) => {
@@ -532,7 +549,7 @@ unsafe fn paint_overlay(hwnd: HWND) {
                             (x0, x0 + fw)
                         }
                         Bar::Indeterminate => {
-                            let block = (track_w / 3).max(BAR_H * 2);
+                            let block = (track_w / 3).max(BAR_H * 4);
                             let travel = (track_w - block).max(1);
                             let t = state.shown_at.elapsed().as_secs_f32();
                             let off = (travel as f32 * (t / 1.1).fract()) as i32;
@@ -541,11 +558,16 @@ unsafe fn paint_overlay(hwnd: HWND) {
                         Bar::None => (x0, x0),
                     };
                     if fx1 - fx0 >= 2 {
-                        let fill_rgn = CreateRoundRectRgn(fx0, y0, fx1 + 1, y1 + 1, BAR_H, BAR_H);
-                        let fill = CreateSolidBrush(COLORREF(accent_color(state.kind)));
-                        let _ = FillRgn(dc, fill_rgn, fill);
-                        let _ = DeleteObject(fill.into());
-                        let _ = DeleteObject(fill_rgn.into());
+                        brand::fill_rect(
+                            dc,
+                            RECT {
+                                left: fx0,
+                                top: y0,
+                                right: fx1,
+                                bottom: y1,
+                            },
+                            brand::VERMILION,
+                        );
                     }
                 }
             }

@@ -25,6 +25,10 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::Graphics::Dxgi::*;
 use windows::core::Interface;
 
+/// Rebuilds allowed in a row after `ACCESS_LOST` before the grab reports the
+/// error so the caller can restart the capture session.
+const ACCESS_LOST_LIMIT: u32 = 8;
+
 /// Errors from desktop capture.
 #[derive(Debug, Clone)]
 pub enum CaptureError {
@@ -110,6 +114,8 @@ pub struct DesktopCapture {
     pointer_y: i32,
     received_frames: u64,
     recoveries: u32,
+    /// Consecutive `ACCESS_LOST` results since the last new frame.
+    access_lost_streak: u32,
 }
 
 impl DesktopCapture {
@@ -289,6 +295,7 @@ impl DesktopCapture {
                                 pointer_y: 0,
                                 received_frames: 0,
                                 recoveries: 0,
+                                access_lost_streak: 0,
                             });
                         }
                         Err(e) => {
@@ -359,6 +366,7 @@ impl DesktopCapture {
             pointer_y: 0,
             received_frames: 0,
             recoveries: 0,
+            access_lost_streak: 0,
         })
     }
 
@@ -489,11 +497,33 @@ impl DesktopCapture {
                         }
                     }
                     self.received_frames += 1;
+                    self.access_lost_streak = 0;
                     Ok(Grab::NewFrame)
                 }
                 Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => Ok(Grab::NoChange),
                 Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
-                    tracing::info!("DXGI duplication access lost; reinitializing");
+                    self.access_lost_streak = self.access_lost_streak.saturating_add(1);
+                    if self.access_lost_streak <= 3 || self.access_lost_streak % 30 == 0 {
+                        tracing::info!(
+                            streak = self.access_lost_streak,
+                            "DXGI duplication access lost; reinitializing"
+                        );
+                    }
+                    // A display that cannot be duplicated right now (for
+                    // example an exclusive fullscreen game) makes every grab
+                    // fail again right after a rebuild. Stop after a few tries
+                    // so the engine can restart the capture with a delay
+                    // instead of spinning the CPU on stale frames.
+                    if self.access_lost_streak > ACCESS_LOST_LIMIT {
+                        self.access_lost_streak = 0;
+                        return Err(CaptureError::AccessLost(format!(
+                            "AcquireNextFrame kept returning ACCESS_LOST ({})",
+                            hr_text(&e)
+                        )));
+                    }
+                    if self.access_lost_streak > 1 {
+                        std::thread::sleep(Duration::from_millis(30));
+                    }
                     match self.rebuild_duplication() {
                         Ok(()) => Ok(Grab::NoChange),
                         Err(err) => Err(CaptureError::AccessLost(format!(

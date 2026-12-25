@@ -40,6 +40,27 @@ Press one hotkey to save the last 30 seconds to 5 minutes of gameplay as an `.mp
 > [!NOTE]
 > The `.exe` is not code-signed yet. Windows SmartScreen may ask for confirmation the first time. Choose **More info** then **Run anyway**.
 
+### Check the file
+
+Release notes for v0.2.6 and newer show the SHA-256 hash of `ringclip.exe`. Release notes for older versions do not show it. Compare the hash with your download. Open PowerShell in the folder that holds `ringclip.exe` and run:
+
+```powershell
+Get-FileHash .\ringclip.exe -Algorithm SHA256
+```
+
+The `Hash` value must match the hash in the release note. If it does not match, delete the file and download it again from the Releases page.
+
+### Antivirus false positives
+
+Some antivirus products flag `ringclip.exe` as a virus. This is a false positive. GitHub Actions builds the file from the source code in this repository, and the file is not packed or changed after the build. Scanners react to what the app does: a global keyboard hook for the hotkey, a start-with-Windows entry, and an update that downloads a new `.exe`. Malware uses the same actions, so scanners cannot tell early. The file is also not code-signed yet, so it has no trusted publisher.
+
+If your antivirus flags the file:
+
+1. Check the SHA-256 hash (see above). If it matches, the file is the one from the release.
+2. Report it to Microsoft as a false positive: <https://www.microsoft.com/en-us/wdsi/filesubmission>. Choose **File**, upload `ringclip.exe`, and select **Incorrectly detected as malware**.
+3. Add an exclusion for `ringclip.exe` in your antivirus product until the vendor corrects the detection.
+4. You can also [build from source](#build-from-source) and run your own `target\release\ringclip.exe`.
+
 ## Usage
 
 - Press **Alt+X** to save the last part of the replay buffer as `ringclip_<app>_<date>_<time>.mp4`.

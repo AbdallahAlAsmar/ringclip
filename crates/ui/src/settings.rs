@@ -1,35 +1,50 @@
-//! Settings window built from standard Win32 controls with the system UI
-//! font and grouped sections.
+//! Settings window, styled with the NOXES studio brand.
 //!
-//! Sections: Clip controls (hotkey), Clips (buffer, output folder), Audio
-//! (microphone, system audio mode, excluded apps), Games (allowlist and
-//! blocklist), and the "start with Windows" toggle. App names come from a
-//! picker of open apps, so no typing is needed.
+//! Deep Ink canvas with Carbon cards, Graphite hairlines, Vermilion for the
+//! primary action, numbered Barlow Condensed section titles and Inter
+//! interface text. Buttons, checkboxes, choice fields and lists are owner
+//! drawn so they follow the brand tokens instead of the Windows theme.
+//!
+//! Layout: four numbered cards (Clip controls, Clips, Audio, Games) and a
+//! bottom bar with the startup toggle and Save/Cancel. Value choices are
+//! buttons that show the current value and open a branded dropdown list on
+//! click, so there are no system-drawn combo boxes on the dark surface.
+//!
+//! App names come from a picker of open apps, so no typing is needed.
 
-use crate::{
-    NoticeKind, UiShared, pcwstr, register_class, shared_from, wide,
-};
+use crate::brand::{self, Face};
+use crate::{NoticeKind, UiShared, pcwstr, register_class, shared_from, wide};
 use ringclip_audio::list_microphones;
 use ringclip_core::autostart;
 use ringclip_core::config::{AudioMode, BUFFER_CHOICES, MicMode, default_output_dir};
 use ringclip_core::hotkey::{Hotkey, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN};
 use ringclip_core::{Config, hotkey::parse_hotkey};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use windows::Win32::Foundation::{COLORREF, CloseHandle, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
-use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+use std::sync::{Mutex, OnceLock};
+use windows::Win32::Foundation::{
+    COLORREF, CloseHandle, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_CLOAKED, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    COLOR_3DFACE, COLOR_WINDOWTEXT, CreateFontIndirectW, DEFAULT_GUI_FONT, DeleteObject,
-    GetStockObject, GetSysColor, GetSysColorBrush, HDC, HGDIOBJ, SetBkColor, SetBkMode,
-    SetTextColor, TRANSPARENT, UpdateWindow,
+    BeginPaint, CreatePen, CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
+    DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteObject, EndPaint, GetDC, GetStockObject, HBRUSH, HDC,
+    HGDIOBJ, InvalidateRect, LineTo, MoveToEx, NULL_PEN, PAINTSTRUCT, PS_SOLID, Polygon, ReleaseDC,
+    SelectObject, SetBkColor, SetBkMode, SetTextColor, UpdateWindow,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
+use windows::Win32::UI::Controls::{
+    DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_GRAYED, ODS_SELECTED,
+    ODT_BUTTON, ODT_LISTBOX,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    EnableWindow, GetKeyState, IsWindowEnabled, SetCapture, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE,
+    VK_HOME, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
@@ -58,35 +73,157 @@ const IDC_BLOCK_REM: i32 = 117;
 const IDC_DESKTOP: i32 = 118;
 const IDC_MICMODE: i32 = 119;
 const IDC_RECORD_HOTKEY: i32 = 120;
+const IDC_HINT_SAVE: i32 = 301;
+const IDC_HINT_EXCLUDE: i32 = 303;
+const IDC_HINT_ALLOW: i32 = 304;
+const IDC_HINT_BLOCK: i32 = 305;
 const IDC_PICKER_LIST: i32 = 201;
 const IDC_SAVE: i32 = 1; // IDOK
 const IDC_CANCEL: i32 = 2; // IDCANCEL
 const BN_CLICKED_CODE: u16 = 0;
-const CBN_SELCHANGE_CODE: u16 = 1;
-const WIN_W: i32 = 636;
-const WIN_H: i32 = 777;
-const PICKER_CLASS: &str = "RingClipAppPicker";
-const PICKER_W: i32 = 356;
-const PICKER_H: i32 = 470;
 const LBN_DBLCLK_CODE: u16 = 2;
-/// Order of the entries in the "System audio" combo box.
-const AUDIO_MODES: [AudioMode; 3] = [AudioMode::All, AudioMode::GameOnly, AudioMode::Exclude];
-/// Order of the entries in the "Microphone mode" combo box.
-const MIC_MODES: [MicMode; 2] = [MicMode::Mix, MicMode::Separate];
 
-/// Device ids shown in the microphone combo box; index 0 is the default microphone.
+// Client-area layout (pixels at 96 DPI, 4 px base spacing).
+const CLIENT_W: i32 = 720;
+const CLIENT_H: i32 = 800;
+const PAD: i32 = 28;
+const RIGHT: i32 = CLIENT_W - PAD;
+const COL_X: i32 = 196;
+/// Label and heading inset inside a card.
+const INSET: i32 = PAD + 16;
+const LIST_ITEM_H: i32 = 24;
+const RADIUS: i32 = 3;
+const CARD_RADIUS: i32 = 4;
+/// Card rectangles: x, y, width, height.
+const CARDS: [(i32, i32, i32, i32); 4] = [
+    (PAD, 54, 664, 150),  // 01 Clip controls
+    (PAD, 214, 664, 118), // 02 Clips
+    (PAD, 342, 664, 252), // 03 Audio
+    (PAD, 604, 664, 120), // 04 Games
+];
+/// Numbered card titles: y, number, name.
+const SECTIONS: [(i32, &str, &str); 4] = [
+    (66, "01", "CLIP CONTROLS"),
+    (226, "02", "CLIPS"),
+    (354, "03", "AUDIO"),
+    (616, "04", "GAMES"),
+];
+/// Outer frames drawn by the parent behind edit and list controls; the child
+/// controls sit 1 px inside so the frame stays visible.
+const FRAMES: [(i32, i32, i32, i32); 6] = [
+    (COL_X, 96, 152, 28),
+    (COL_X, 132, 152, 28),
+    (COL_X, 292, 392, 28),
+    (COL_X, 524, 400, 54),
+    (44, 668, 234, 46),
+    (376, 668, 222, 46),
+];
+
+const DROPDOWN_CLASS: &str = "RingClipDropdown";
+/// Height of one row in the open dropdown list.
+const DROPDOWN_ITEM_H: i32 = 28;
+/// Inner padding of the dropdown list plate.
+const DROPDOWN_PAD: i32 = 4;
+/// Most rows shown at once; longer lists scroll with the mouse wheel.
+const DROPDOWN_MAX_ROWS: usize = 10;
+
+const PICKER_CLASS: &str = "RingClipAppPicker";
+const PICKER_CLIENT_W: i32 = 380;
+const PICKER_CLIENT_H: i32 = 452;
+const PICKER_PAD: i32 = 20;
+
+/// Order of the entries in the "System audio" choice field.
+const AUDIO_MODES: [AudioMode; 3] = [AudioMode::All, AudioMode::GameOnly, AudioMode::Exclude];
+/// Order of the entries in the "Microphone mode" choice field.
+const MIC_MODES: [MicMode; 2] = [MicMode::Mix, MicMode::Separate];
+const TEXT_LINE: u32 = DT_SINGLELINE.0 | DT_VCENTER.0 | DT_NOPREFIX.0;
+
+/// Device ids shown in the microphone choice; index 0 is the default microphone.
 static MIC_IDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Device names shown in the microphone choice; index 0 is the default microphone.
+static MIC_NAMES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// Original window procedure of the hotkey edit controls (after subclassing).
 static HOTKEY_OLD_PROC: AtomicIsize = AtomicIsize::new(0);
 static RECORD_OLD_PROC: AtomicIsize = AtomicIsize::new(0);
-/// System UI font used by the settings window; 0 when not created yet.
-static SETTINGS_FONT: AtomicIsize = AtomicIsize::new(0);
 /// Set when the app picker window has closed, ending its modal loop.
 static PICKER_DONE: AtomicBool = AtomicBool::new(false);
+/// State of the open dropdown list (one at a time).
+struct DropdownState {
+    items: Vec<String>,
+    current: usize,
+    hover: Option<usize>,
+    top: usize,
+    visible: usize,
+}
+static DROPDOWN: Mutex<Option<DropdownState>> = Mutex::new(None);
+/// Chosen index of the dropdown list (None when cancelled).
+static DROPDOWN_RESULT: Mutex<Option<usize>> = Mutex::new(None);
+/// Set when the dropdown window has closed, ending its modal loop.
+static DROPDOWN_DONE: AtomicBool = AtomicBool::new(false);
 /// App names shown in the picker (index = list box index).
 static PICKER_APPS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// App names chosen in the picker.
 static PICKER_RESULT: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+// ---------------------------------------------------------------------------
+// Brand fonts and cached surfaces
+// ---------------------------------------------------------------------------
+
+/// Fonts used by the settings window and the picker. Created once and kept
+/// for the process lifetime (a few KiB).
+struct UiFonts {
+    label: isize,
+    hint: isize,
+    input: isize,
+    button: isize,
+    button_small: isize,
+    title: isize,
+    picker_title: isize,
+    section: isize,
+    eyebrow: isize,
+    choice: isize,
+    list: isize,
+}
+
+fn ui_fonts() -> &'static UiFonts {
+    static FONTS: OnceLock<UiFonts> = OnceLock::new();
+    FONTS.get_or_init(|| unsafe {
+        UiFonts {
+            label: brand::font(Face::Medium, 12),
+            hint: brand::font(Face::Regular, 11),
+            input: brand::font(Face::Regular, 13),
+            button: brand::font(Face::SemiBold, 13),
+            button_small: brand::font(Face::SemiBold, 11),
+            title: brand::font(Face::DisplayBold, 30),
+            picker_title: brand::font(Face::DisplayBold, 26),
+            section: brand::font(Face::DisplayBold, 17),
+            eyebrow: brand::font(Face::SemiBold, 10),
+            choice: brand::font(Face::Regular, 12),
+            list: brand::font(Face::Regular, 12),
+        }
+    })
+}
+
+fn deep_ink_brush() -> HBRUSH {
+    static BRUSH: OnceLock<isize> = OnceLock::new();
+    HBRUSH(
+        *BRUSH.get_or_init(|| unsafe {
+            CreateSolidBrush(COLORREF(brand::DEEP_INK)).0 as isize
+        }) as *mut _,
+    )
+}
+
+fn carbon_brush() -> HBRUSH {
+    static BRUSH: OnceLock<isize> = OnceLock::new();
+    HBRUSH(
+        *BRUSH.get_or_init(|| unsafe { CreateSolidBrush(COLORREF(brand::CARBON)).0 as isize })
+            as *mut _,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Settings window lifecycle
+// ---------------------------------------------------------------------------
 
 /// Creates (or focuses) the settings window, filled with the current config.
 pub(crate) fn open_settings_window(shared: &mut UiShared) {
@@ -105,19 +242,22 @@ pub(crate) fn open_settings_window(shared: &mut UiShared) {
                 pcwstr(&class_name),
                 Some(settings_proc),
                 hinstance,
-                COLOR_3DFACE.0,
+                windows::Win32::Graphics::Gdi::COLOR_3DFACE.0,
             );
         });
-        let title = wide("ringclip Settings");
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;
+        let ex = WS_EX_APPWINDOW;
+        let (win_w, win_h) = window_size_for_client(style, ex, CLIENT_W, CLIENT_H);
+        let title = wide("RINGCLIP — Settings");
         let hwnd = match CreateWindowExW(
-            WS_EX_APPWINDOW,
+            ex,
             pcwstr(&class_name),
             pcwstr(&title),
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+            style,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            WIN_W,
-            WIN_H,
+            win_w,
+            win_h,
             None,
             None,
             Some(hinstance.into()),
@@ -131,7 +271,7 @@ pub(crate) fn open_settings_window(shared: &mut UiShared) {
         };
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, shared as *mut UiShared as isize);
         shared.settings_hwnd = hwnd;
-        ensure_ui_font();
+        brand_window(hwnd);
         build_controls(hwnd, &shared.config);
         let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
         let _ = UpdateWindow(hwnd);
@@ -139,37 +279,64 @@ pub(crate) fn open_settings_window(shared: &mut UiShared) {
     }
 }
 
-/// Creates the system message font (Segoe UI at the user's text size) once.
-unsafe fn ensure_ui_font() {
-    if SETTINGS_FONT.load(Ordering::Relaxed) != 0 {
-        return;
-    }
+/// Applies the dark title bar and the NOXES icon to a top-level window.
+unsafe fn brand_window(hwnd: HWND) {
     unsafe {
-        let mut ncm = NONCLIENTMETRICSW {
-            cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32,
-            ..Default::default()
-        };
-        let ok = SystemParametersInfoW(
-            SPI_GETNONCLIENTMETRICS,
-            ncm.cbSize,
-            Some(&mut ncm as *mut _ as *mut _),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        let on: u32 = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &on as *const u32 as *const _,
+            std::mem::size_of::<u32>() as u32,
         );
-        if ok.is_ok() {
-            let font = CreateFontIndirectW(&ncm.lfMessageFont);
-            SETTINGS_FONT.store(font.0 as isize, Ordering::Relaxed);
+        let icon = crate::icon::app_icon();
+        if !icon.0.is_null() {
+            SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_SMALL as usize)),
+                Some(LPARAM(icon.0 as isize)),
+            );
+            SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_BIG as usize)),
+                Some(LPARAM(icon.0 as isize)),
+            );
         }
     }
 }
 
-/// Font for all settings controls (system UI font, or the stock GUI font).
-unsafe fn ui_font() -> HGDIOBJ {
-    let raw = SETTINGS_FONT.load(Ordering::Relaxed);
-    if raw != 0 {
-        HGDIOBJ(raw as *mut _)
-    } else {
-        unsafe { GetStockObject(DEFAULT_GUI_FONT) }
+/// Outer window size that gives a `cw` x `ch` client area for `style`.
+unsafe fn window_size_for_client(
+    style: WINDOW_STYLE,
+    ex: WINDOW_EX_STYLE,
+    cw: i32,
+    ch: i32,
+) -> (i32, i32) {
+    let mut rc = RECT {
+        left: 0,
+        top: 0,
+        right: cw,
+        bottom: ch,
+    };
+    unsafe {
+        let _ = AdjustWindowRectEx(&mut rc, style, false, ex);
     }
+    (rc.right - rc.left, rc.bottom - rc.top)
+}
+
+// ---------------------------------------------------------------------------
+// Control creation
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum FontKind {
+    Label,
+    Hint,
+    Input,
+    List,
+    Owner,
 }
 
 struct ControlSpec {
@@ -182,6 +349,20 @@ struct ControlSpec {
     w: i32,
     h: i32,
     id: i32,
+    font: FontKind,
+}
+
+unsafe fn set_ctl_font(ctl: HWND, font: isize) {
+    if font != 0 {
+        unsafe {
+            SendMessageW(
+                ctl,
+                WM_SETFONT,
+                Some(WPARAM(font as usize)),
+                Some(LPARAM(1)),
+            );
+        }
+    }
 }
 
 unsafe fn create_control(parent: HWND, hinstance: HINSTANCE, spec: &ControlSpec) -> Option<HWND> {
@@ -208,13 +389,15 @@ unsafe fn create_control(parent: HWND, hinstance: HINSTANCE, spec: &ControlSpec)
         );
         match hwnd {
             Ok(h) => {
-                let font = ui_font();
-                SendMessageW(
-                    h,
-                    WM_SETFONT,
-                    Some(WPARAM(font.0 as usize)),
-                    Some(LPARAM(1)),
-                );
+                let fonts = ui_fonts();
+                let font = match spec.font {
+                    FontKind::Label => fonts.label,
+                    FontKind::Hint => fonts.hint,
+                    FontKind::Input => fonts.input,
+                    FontKind::List => fonts.list,
+                    FontKind::Owner => 0,
+                };
+                set_ctl_font(h, font);
                 Some(h)
             }
             Err(e) => {
@@ -225,167 +408,607 @@ unsafe fn create_control(parent: HWND, hinstance: HINSTANCE, spec: &ControlSpec)
     }
 }
 
+/// True for the informational label controls that use muted text.
+fn is_hint_id(id: i32) -> bool {
+    matches!(id, IDC_HINT_SAVE | IDC_HINT_EXCLUDE | IDC_HINT_ALLOW | IDC_HINT_BLOCK)
+}
+
+/// True for the owner-drawn checkboxes.
+fn is_check_id(id: i32) -> bool {
+    matches!(id, IDC_DESKTOP | IDC_MIC | IDC_AUTOSTART)
+}
+
+/// True for the owner-drawn value choice buttons.
+fn is_choice_id(id: i32) -> bool {
+    matches!(id, IDC_BUFFER | IDC_MICDEV | IDC_MICMODE | IDC_AUDIOMODE)
+}
+
+/// Values shown by a choice field, in click order.
+fn choice_items(id: i32) -> Vec<String> {
+    match id {
+        IDC_BUFFER => BUFFER_CHOICES.iter().map(|&s| buffer_label(s)).collect(),
+        IDC_MICDEV => {
+            let mut items = vec!["(Default microphone)".to_string()];
+            if let Ok(names) = MIC_NAMES.lock() {
+                items.extend(names.iter().cloned());
+            }
+            items
+        }
+        IDC_MICMODE => MIC_MODES.iter().map(|m| m.label().to_string()).collect(),
+        IDC_AUDIOMODE => AUDIO_MODES.iter().map(|m| m.label().to_string()).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Current index of a choice control (stored in its window user data).
+unsafe fn choice_index(ctl: HWND) -> usize {
+    unsafe { GetWindowLongPtrW(ctl, GWLP_USERDATA).max(0) as usize }
+}
+
+unsafe fn choice_index_by_id(hwnd: HWND, id: i32) -> usize {
+    unsafe {
+        GetDlgItem(Some(hwnd), id)
+            .map(|ctl| choice_index(ctl))
+            .unwrap_or(0)
+    }
+}
+
+unsafe fn set_choice_by_id(hwnd: HWND, id: i32, index: usize) {
+    unsafe {
+        let Ok(ctl) = GetDlgItem(Some(hwnd), id) else {
+            return;
+        };
+        let items = choice_items(id);
+        let idx = if items.is_empty() { 0 } else { index % items.len() };
+        SetWindowLongPtrW(ctl, GWLP_USERDATA, idx as isize);
+        if let Some(label) = items.get(idx) {
+            set_text(ctl, label);
+        }
+        let _ = InvalidateRect(Some(ctl), None, false);
+    }
+}
+
+/// Opens the dropdown list for a choice field and stores the picked value.
+unsafe fn open_dropdown(hwnd: HWND, id: i32) {
+    unsafe {
+        let Ok(ctl) = GetDlgItem(Some(hwnd), id) else {
+            return;
+        };
+        if !IsWindowEnabled(ctl).as_bool() {
+            return;
+        }
+        let items = choice_items(id);
+        if items.is_empty() {
+            return;
+        }
+        let current = choice_index(ctl);
+        if let Some(idx) = show_dropdown(hwnd, ctl, items, current) {
+            set_choice_by_id(hwnd, id, idx);
+            if id == IDC_AUDIOMODE {
+                update_audio_controls(hwnd);
+            }
+        }
+    }
+}
+
+/// Shows the dropdown list under a choice field and waits for a pick.
+/// Returns the chosen index, or `None` when the list is closed without a pick.
+unsafe fn show_dropdown(
+    owner: HWND,
+    ctl: HWND,
+    items: Vec<String>,
+    current: usize,
+) -> Option<usize> {
+    unsafe {
+        let Ok(hinstance) = GetModuleHandleW(None) else {
+            return None;
+        };
+        let class_name = wide(DROPDOWN_CLASS);
+        static REGISTERED: std::sync::Once = std::sync::Once::new();
+        REGISTERED.call_once(|| {
+            // -1 gives a null background brush: the dropdown paints itself.
+            if let Err(e) = register_class(
+                pcwstr(&class_name),
+                Some(dropdown_proc),
+                hinstance,
+                -1,
+            ) {
+                tracing::warn!("cannot register dropdown class: {e}");
+            }
+        });
+        let fonts = ui_fonts();
+        let screen_w = GetSystemMetrics(SM_CXSCREEN).max(320);
+        let screen_h = GetSystemMetrics(SM_CYSCREEN).max(240);
+        // Size the list to the widest item, at least as wide as the field.
+        let mut field = RECT::default();
+        let _ = GetWindowRect(ctl, &mut field);
+        let mut text_w = 0;
+        let dc = GetDC(Some(ctl));
+        if !dc.0.is_null() {
+            for item in &items {
+                let (tw, _) = brand::text_extent(dc, item, brand::hgdi(fonts.choice));
+                text_w = text_w.max(tw);
+            }
+            ReleaseDC(Some(ctl), dc);
+        }
+        let width = (field.right - field.left)
+            .max(text_w + 44)
+            .min(screen_w - 16)
+            .max(120);
+        let visible = items.len().clamp(1, DROPDOWN_MAX_ROWS);
+        let height = visible as i32 * DROPDOWN_ITEM_H + DROPDOWN_PAD * 2;
+        let mut x = field.left.min(screen_w - width - 8).max(8);
+        let mut y = field.bottom + 2;
+        if y + height > screen_h - 8 {
+            y = field.top - height - 2;
+        }
+        if y < 8 {
+            y = 8;
+        }
+        if x < 8 {
+            x = 8;
+        }
+        // Start the visible window at the current value when it is far down.
+        let top = if current >= visible {
+            (current + 1 - visible).min(items.len() - visible)
+        } else {
+            0
+        };
+        if let Ok(mut guard) = DROPDOWN.lock() {
+            *guard = Some(DropdownState {
+                items,
+                current,
+                hover: None,
+                top,
+                visible,
+            });
+        }
+        if let Ok(mut res) = DROPDOWN_RESULT.lock() {
+            *res = None;
+        }
+        DROPDOWN_DONE.store(false, Ordering::Relaxed);
+        let title = wide("");
+        let hwnd = match CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            pcwstr(&class_name),
+            pcwstr(&title),
+            WS_POPUP,
+            x,
+            y,
+            width,
+            height,
+            Some(owner),
+            None,
+            Some(hinstance.into()),
+            None,
+        ) {
+            Ok(h) => h,
+            Err(e) => {
+                tracing::warn!("cannot create dropdown list: {e}");
+                if let Ok(mut guard) = DROPDOWN.lock() {
+                    *guard = None;
+                }
+                return None;
+            }
+        };
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetCapture(hwnd);
+        // Modal loop: wait until the dropdown window is destroyed.
+        let mut msg = MSG::default();
+        while !DROPDOWN_DONE.load(Ordering::Relaxed) {
+            let r = GetMessageW(&mut msg, None, 0, 0);
+            if !r.as_bool() {
+                PostQuitMessage(msg.wParam.0 as i32);
+                break;
+            }
+            let _ = TranslateMessage(&msg);
+            let _ = DispatchMessageW(&msg);
+        }
+        if let Ok(mut guard) = DROPDOWN.lock() {
+            *guard = None;
+        }
+        DROPDOWN_RESULT.lock().ok().and_then(|res| *res)
+    }
+}
+
+/// Index of the dropdown row under a client y coordinate.
+fn dropdown_row_at(st: &DropdownState, y: i32) -> Option<usize> {
+    let rel = y - DROPDOWN_PAD;
+    if rel < 0 {
+        return None;
+    }
+    let row = (rel / DROPDOWN_ITEM_H) as usize;
+    if row >= st.visible {
+        return None;
+    }
+    let idx = st.top + row;
+    if idx < st.items.len() { Some(idx) } else { None }
+}
+
+unsafe fn paint_dropdown(hwnd: HWND) {
+    unsafe {
+        let snapshot = DROPDOWN.lock().ok().and_then(|guard| {
+            guard.as_ref().map(|st| {
+                (
+                    st.items.clone(),
+                    st.current,
+                    st.hover,
+                    st.top,
+                    st.visible,
+                )
+            })
+        });
+        let mut ps = PAINTSTRUCT::default();
+        let dc = BeginPaint(hwnd, &mut ps);
+        let mut client = RECT::default();
+        let _ = GetClientRect(hwnd, &mut client);
+        brand::plate(dc, client, brand::CARBON, Some(brand::GRAPHITE), CARD_RADIUS);
+        if let Some((items, current, hover, top, visible)) = snapshot {
+            for row in 0..visible {
+                let idx = top + row;
+                let Some(label) = items.get(idx) else {
+                    break;
+                };
+                let top_y = DROPDOWN_PAD + row as i32 * DROPDOWN_ITEM_H;
+                let row_rc = RECT {
+                    left: 1,
+                    top: top_y,
+                    right: client.right - 1,
+                    bottom: top_y + DROPDOWN_ITEM_H,
+                };
+                let is_hover = hover == Some(idx);
+                let is_current = idx == current;
+                if is_hover {
+                    brand::fill_rect(dc, row_rc, brand::CARBON_HOVER);
+                }
+                if is_hover || is_current {
+                    brand::fill_rect(
+                        dc,
+                        RECT {
+                            left: row_rc.left + 3,
+                            top: row_rc.top + 6,
+                            right: row_rc.left + 5,
+                            bottom: row_rc.bottom - 6,
+                        },
+                        brand::VERMILION,
+                    );
+                }
+                brand::draw_text(
+                    dc,
+                    label,
+                    RECT {
+                        left: row_rc.left + 14,
+                        top: row_rc.top,
+                        right: row_rc.right - 10,
+                        bottom: row_rc.bottom,
+                    },
+                    brand::hgdi(ui_fonts().choice),
+                    brand::CHALK,
+                    TEXT_LINE | DT_LEFT.0 | DT_END_ELLIPSIS.0,
+                    0,
+                );
+            }
+            // Slim scroll marker when the list is longer than the visible rows.
+            if items.len() > visible && !items.is_empty() {
+                let track_top = client.top + DROPDOWN_PAD + 2;
+                let track_bottom = client.bottom - DROPDOWN_PAD - 2;
+                let track_h = (track_bottom - track_top).max(1);
+                let thumb_h = (track_h * visible as i32 / items.len() as i32).max(12);
+                let max_top = (items.len() - visible).max(1) as i32;
+                let thumb_top = track_top + (track_h - thumb_h) * top as i32 / max_top;
+                brand::fill_round(
+                    dc,
+                    RECT {
+                        left: client.right - 6,
+                        top: thumb_top,
+                        right: client.right - 3,
+                        bottom: thumb_top + thumb_h,
+                    },
+                    brand::GRAPHITE,
+                    1,
+                );
+            }
+        }
+        let _ = EndPaint(hwnd, &ps);
+    }
+}
+
+/// Closes the dropdown list and keeps the result (None when cancelled).
+unsafe fn dropdown_finish(hwnd: HWND, result: Option<usize>) {
+    unsafe {
+        if let Ok(mut res) = DROPDOWN_RESULT.lock() {
+            *res = result;
+        }
+        let _ = DestroyWindow(hwnd);
+    }
+}
+
+/// Moves the highlight to the dropdown row under a client y coordinate.
+unsafe fn dropdown_point(hwnd: HWND, y: i32) {
+    unsafe {
+        let changed = if let Ok(mut guard) = DROPDOWN.lock() {
+            if let Some(st) = guard.as_mut() {
+                let next = dropdown_row_at(st, y);
+                if st.hover != next {
+                    st.hover = next;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if changed {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+}
+
+/// Scrolls the visible window of a long dropdown list by `delta` rows.
+unsafe fn dropdown_scroll(hwnd: HWND, delta: i32) {
+    unsafe {
+        let changed = if let Ok(mut guard) = DROPDOWN.lock() {
+            if let Some(st) = guard.as_mut() {
+                let len = st.items.len();
+                if len <= st.visible {
+                    false
+                } else {
+                    let max_top = (len - st.visible) as i32;
+                    let next = (st.top as i32 + delta).clamp(0, max_top) as usize;
+                    if next != st.top {
+                        st.top = next;
+                        true
+                    } else {
+                        false
+                    }
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if changed {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+}
+
+/// Moves the dropdown highlight by a keyboard step, scrolling when needed.
+unsafe fn dropdown_step(hwnd: HWND, step: i32, jump: Option<usize>) {
+    unsafe {
+        let changed = if let Ok(mut guard) = DROPDOWN.lock() {
+            if let Some(st) = guard.as_mut() {
+                let len = st.items.len() as i32;
+                if len == 0 {
+                    false
+                } else {
+                    let target = match jump {
+                        Some(end) => {
+                            if end == 0 { 0 } else { len - 1 }
+                        }
+                        None => match st.hover {
+                            Some(h) => (h as i32 + step).clamp(0, len - 1),
+                            None => st.current as i32,
+                        },
+                    } as usize;
+                    st.hover = Some(target);
+                    if target < st.top {
+                        st.top = target;
+                    } else if target >= st.top + st.visible {
+                        st.top = target + 1 - st.visible;
+                    }
+                    true
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if changed {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+}
+
+unsafe extern "system" fn dropdown_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_PAINT => {
+                paint_dropdown(hwnd);
+                LRESULT(0)
+            }
+            WM_ERASEBKGND => LRESULT(1),
+            WM_MOUSEMOVE => {
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                dropdown_point(hwnd, y);
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN => {
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let mut client = RECT::default();
+                let _ = GetClientRect(hwnd, &mut client);
+                let inside = x >= 0 && y >= 0 && x < client.right && y < client.bottom;
+                let picked = if inside {
+                    DROPDOWN
+                        .lock()
+                        .ok()
+                        .and_then(|guard| guard.as_ref().and_then(|st| dropdown_row_at(st, y)))
+                } else {
+                    None
+                };
+                dropdown_finish(hwnd, picked);
+                LRESULT(0)
+            }
+            WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+                dropdown_finish(hwnd, None);
+                LRESULT(0)
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let rows = (delta / 120) * 3;
+                dropdown_scroll(hwnd, -rows);
+                LRESULT(0)
+            }
+            WM_KEYDOWN => {
+                let vk = wparam.0 as u16;
+                if vk == VK_ESCAPE.0 {
+                    dropdown_finish(hwnd, None);
+                } else if vk == VK_RETURN.0 {
+                    let picked = DROPDOWN
+                        .lock()
+                        .ok()
+                        .and_then(|guard| guard.as_ref().and_then(|st| st.hover));
+                    dropdown_finish(hwnd, picked);
+                } else if vk == VK_DOWN.0 {
+                    dropdown_step(hwnd, 1, None);
+                } else if vk == VK_UP.0 {
+                    dropdown_step(hwnd, -1, None);
+                } else if vk == VK_HOME.0 {
+                    dropdown_step(hwnd, 0, Some(0));
+                } else if vk == VK_END.0 {
+                    dropdown_step(hwnd, 0, Some(1));
+                }
+                LRESULT(0)
+            }
+            WM_CLOSE => {
+                dropdown_finish(hwnd, None);
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                DROPDOWN_DONE.store(true, Ordering::Relaxed);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+}
+
 unsafe fn build_controls(hwnd: HWND, cfg: &Config) {
     unsafe {
         let Ok(hinstance) = GetModuleHandleW(None) else {
             return;
         };
         let child = WS_CHILD.0 | WS_VISIBLE.0;
-        let label = child;
+        let static_style = child;
         let edit = child | ES_AUTOHSCROLL as u32;
-        let list_box = child | WS_VSCROLL.0 | LBS_NOINTEGRALHEIGHT as u32;
         let hotkey_edit = edit | ES_READONLY as u32;
-        let btn = child | BS_PUSHBUTTON as u32;
-        let defbtn = child | BS_DEFPUSHBUTTON as u32;
-        let combo_style = child | WS_VSCROLL.0 | CBS_DROPDOWNLIST as u32;
-        let check_style = child | BS_AUTOCHECKBOX as u32;
-        let group_style = child | BS_GROUPBOX as u32;
+        let list_box = child
+            | WS_VSCROLL.0
+            | LBS_NOINTEGRALHEIGHT as u32
+            | LBS_OWNERDRAWFIXED as u32
+            | LBS_HASSTRINGS as u32;
+        let owner_btn = child | BS_OWNERDRAW as u32 | WS_TABSTOP.0;
 
         let specs: Vec<ControlSpec> = vec![
-            // Section frames first so the controls sit on top of them.
-            ControlSpec { class: w!("BUTTON"), text: "Clip controls".into(), style: group_style, ex_style: 0, x: 16, y: 14, w: 588, h: 112, id: 0 },
-            ControlSpec { class: w!("BUTTON"), text: "Clips".into(), style: group_style, ex_style: 0, x: 16, y: 138, w: 588, h: 98, id: 0 },
-            ControlSpec { class: w!("BUTTON"), text: "Audio".into(), style: group_style, ex_style: 0, x: 16, y: 244, w: 588, h: 221, id: 0 },
-            ControlSpec { class: w!("BUTTON"), text: "Games".into(), style: group_style, ex_style: 0, x: 16, y: 473, w: 588, h: 172, id: 0 },
-            // Clip controls.
-            ControlSpec { class: w!("STATIC"), text: "Save clip hotkey:".into(), style: label, ex_style: 0, x: 32, y: 40, w: 132, h: 18, id: 0 },
-            ControlSpec { class: w!("EDIT"), text: cfg.hotkey.clone(), style: hotkey_edit, ex_style: WS_EX_CLIENTEDGE.0, x: 170, y: 35, w: 150, h: 24, id: IDC_HOTKEY },
-            ControlSpec { class: w!("STATIC"), text: "Click the box, then press the keys.".into(), style: label, ex_style: 0, x: 334, y: 40, w: 250, h: 18, id: 0 },
-            ControlSpec { class: w!("STATIC"), text: "Record hotkey:".into(), style: label, ex_style: 0, x: 32, y: 68, w: 132, h: 18, id: 0 },
-            ControlSpec { class: w!("EDIT"), text: cfg.record_hotkey.clone(), style: hotkey_edit, ex_style: WS_EX_CLIENTEDGE.0, x: 170, y: 63, w: 150, h: 24, id: IDC_RECORD_HOTKEY },
-            ControlSpec { class: w!("STATIC"), text: "Same key starts and stops a recording.".into(), style: label, ex_style: 0, x: 334, y: 68, w: 250, h: 18, id: 0 },
-            ControlSpec { class: w!("BUTTON"), text: "Capture the desktop at all times (no game needed)".into(), style: check_style, ex_style: 0, x: 32, y: 94, w: 540, h: 20, id: IDC_DESKTOP },
-            // Clips.
-            ControlSpec { class: w!("STATIC"), text: "Replay buffer:".into(), style: label, ex_style: 0, x: 32, y: 168, w: 132, h: 18, id: 0 },
-            ControlSpec { class: w!("COMBOBOX"), text: String::new(), style: combo_style, ex_style: 0, x: 170, y: 163, w: 150, h: 220, id: IDC_BUFFER },
-            ControlSpec { class: w!("STATIC"), text: "Output folder:".into(), style: label, ex_style: 0, x: 32, y: 200, w: 132, h: 18, id: 0 },
-            ControlSpec { class: w!("EDIT"), text: String::new(), style: edit, ex_style: WS_EX_CLIENTEDGE.0, x: 170, y: 195, w: 330, h: 24, id: IDC_OUTPUT },
-            ControlSpec { class: w!("BUTTON"), text: "Browse...".into(), style: btn, ex_style: 0, x: 508, y: 195, w: 80, h: 24, id: IDC_BROWSE },
-            // Audio.
-            ControlSpec { class: w!("BUTTON"), text: "Capture microphone".into(), style: check_style, ex_style: 0, x: 32, y: 262, w: 420, h: 20, id: IDC_MIC },
-            ControlSpec { class: w!("STATIC"), text: "Microphone device:".into(), style: label, ex_style: 0, x: 32, y: 293, w: 132, h: 18, id: 0 },
-            ControlSpec { class: w!("COMBOBOX"), text: String::new(), style: combo_style, ex_style: 0, x: 170, y: 288, w: 410, h: 220, id: IDC_MICDEV },
-            ControlSpec { class: w!("STATIC"), text: "Microphone mode:".into(), style: label, ex_style: 0, x: 32, y: 324, w: 132, h: 18, id: 0 },
-            ControlSpec { class: w!("COMBOBOX"), text: String::new(), style: combo_style, ex_style: 0, x: 170, y: 319, w: 280, h: 120, id: IDC_MICMODE },
-            ControlSpec { class: w!("STATIC"), text: "System audio to record:".into(), style: label, ex_style: 0, x: 32, y: 355, w: 138, h: 18, id: 0 },
-            ControlSpec { class: w!("COMBOBOX"), text: String::new(), style: combo_style, ex_style: 0, x: 170, y: 350, w: 250, h: 200, id: IDC_AUDIOMODE },
-            ControlSpec { class: w!("STATIC"), text: "Apps to leave out (first running match used):".into(), style: label, ex_style: 0, x: 32, y: 381, w: 556, h: 18, id: 0 },
-            ControlSpec { class: w!("LISTBOX"), text: cfg.audio_exclude.join("\r\n"), style: list_box, ex_style: WS_EX_CLIENTEDGE.0, x: 32, y: 401, w: 470, h: 54, id: IDC_EXCLUDE },
-            ControlSpec { class: w!("BUTTON"), text: "Add app...".into(), style: btn, ex_style: 0, x: 506, y: 401, w: 82, h: 26, id: IDC_EXCLUDE_ADD },
-            ControlSpec { class: w!("BUTTON"), text: "Remove".into(), style: btn, ex_style: 0, x: 506, y: 429, w: 82, h: 26, id: IDC_EXCLUDE_REM },
-            // Games.
-            ControlSpec { class: w!("STATIC"), text: "Game allowlist (empty = any fullscreen game)".into(), style: label, ex_style: 0, x: 32, y: 491, w: 556, h: 18, id: 0 },
-            ControlSpec { class: w!("LISTBOX"), text: cfg.allowlist.join("\r\n"), style: list_box, ex_style: WS_EX_CLIENTEDGE.0, x: 32, y: 511, w: 470, h: 46, id: IDC_ALLOW },
-            ControlSpec { class: w!("BUTTON"), text: "Add app...".into(), style: btn, ex_style: 0, x: 506, y: 511, w: 82, h: 22, id: IDC_ALLOW_ADD },
-            ControlSpec { class: w!("BUTTON"), text: "Remove".into(), style: btn, ex_style: 0, x: 506, y: 535, w: 82, h: 22, id: IDC_ALLOW_REM },
-            ControlSpec { class: w!("STATIC"), text: "Game blocklist: never captured".into(), style: label, ex_style: 0, x: 32, y: 565, w: 556, h: 18, id: 0 },
-            ControlSpec { class: w!("LISTBOX"), text: cfg.blocklist.join("\r\n"), style: list_box, ex_style: WS_EX_CLIENTEDGE.0, x: 32, y: 585, w: 470, h: 46, id: IDC_BLOCK },
-            ControlSpec { class: w!("BUTTON"), text: "Add app...".into(), style: btn, ex_style: 0, x: 506, y: 585, w: 82, h: 22, id: IDC_BLOCK_ADD },
-            ControlSpec { class: w!("BUTTON"), text: "Remove".into(), style: btn, ex_style: 0, x: 506, y: 609, w: 82, h: 22, id: IDC_BLOCK_REM },
-            // Bottom row.
-            ControlSpec { class: w!("BUTTON"), text: "Start ringclip when Windows starts".into(), style: check_style, ex_style: 0, x: 16, y: 657, w: 420, h: 20, id: IDC_AUTOSTART },
-            ControlSpec { class: w!("BUTTON"), text: "Save".into(), style: defbtn, ex_style: 0, x: 418, y: 689, w: 92, h: 28, id: IDC_SAVE },
-            ControlSpec { class: w!("BUTTON"), text: "Cancel".into(), style: btn, ex_style: 0, x: 520, y: 689, w: 92, h: 28, id: IDC_CANCEL },
+            // ---- 01 Clip controls -------------------------------------------------
+            ControlSpec { class: w!("STATIC"), text: "Save clip hotkey".into(), style: static_style, ex_style: 0, x: INSET, y: 101, w: 140, h: 18, id: 0, font: FontKind::Label },
+            ControlSpec { class: w!("EDIT"), text: cfg.hotkey.clone(), style: hotkey_edit, ex_style: 0, x: COL_X + 1, y: 97, w: 150, h: 26, id: IDC_HOTKEY, font: FontKind::Input },
+            ControlSpec { class: w!("STATIC"), text: "Record hotkey".into(), style: static_style, ex_style: 0, x: INSET, y: 137, w: 140, h: 18, id: 0, font: FontKind::Label },
+            ControlSpec { class: w!("EDIT"), text: cfg.record_hotkey.clone(), style: hotkey_edit, ex_style: 0, x: COL_X + 1, y: 133, w: 150, h: 26, id: IDC_RECORD_HOTKEY, font: FontKind::Input },
+            ControlSpec { class: w!("BUTTON"), text: "Capture the desktop at all times (no game needed)".into(), style: owner_btn, ex_style: 0, x: COL_X, y: 170, w: 440, h: 22, id: IDC_DESKTOP, font: FontKind::Owner },
+            // ---- 02 Clips ---------------------------------------------------------
+            ControlSpec { class: w!("STATIC"), text: "Replay buffer".into(), style: static_style, ex_style: 0, x: INSET, y: 261, w: 140, h: 18, id: 0, font: FontKind::Label },
+            ControlSpec { class: w!("BUTTON"), text: String::new(), style: owner_btn, ex_style: 0, x: COL_X, y: 256, w: 180, h: 28, id: IDC_BUFFER, font: FontKind::Owner },
+            ControlSpec { class: w!("STATIC"), text: "Output folder".into(), style: static_style, ex_style: 0, x: INSET, y: 297, w: 140, h: 18, id: 0, font: FontKind::Label },
+            ControlSpec { class: w!("EDIT"), text: String::new(), style: edit, ex_style: 0, x: COL_X + 1, y: 293, w: 390, h: 26, id: IDC_OUTPUT, font: FontKind::Input },
+            ControlSpec { class: w!("BUTTON"), text: "Browse…".into(), style: owner_btn, ex_style: 0, x: 596, y: 292, w: 96, h: 28, id: IDC_BROWSE, font: FontKind::Owner },
+            // ---- 03 Audio ---------------------------------------------------------
+            ControlSpec { class: w!("BUTTON"), text: "Capture microphone".into(), style: owner_btn, ex_style: 0, x: COL_X, y: 384, w: 400, h: 22, id: IDC_MIC, font: FontKind::Owner },
+            ControlSpec { class: w!("STATIC"), text: "Microphone".into(), style: static_style, ex_style: 0, x: INSET, y: 417, w: 140, h: 18, id: 0, font: FontKind::Label },
+            ControlSpec { class: w!("BUTTON"), text: String::new(), style: owner_btn, ex_style: 0, x: COL_X, y: 412, w: 480, h: 28, id: IDC_MICDEV, font: FontKind::Owner },
+            ControlSpec { class: w!("STATIC"), text: "Microphone mode".into(), style: static_style, ex_style: 0, x: INSET, y: 453, w: 140, h: 18, id: 0, font: FontKind::Label },
+            ControlSpec { class: w!("BUTTON"), text: String::new(), style: owner_btn, ex_style: 0, x: COL_X, y: 448, w: 300, h: 28, id: IDC_MICMODE, font: FontKind::Owner },
+            ControlSpec { class: w!("STATIC"), text: "System audio".into(), style: static_style, ex_style: 0, x: INSET, y: 489, w: 140, h: 18, id: 0, font: FontKind::Label },
+            ControlSpec { class: w!("BUTTON"), text: String::new(), style: owner_btn, ex_style: 0, x: COL_X, y: 484, w: 300, h: 28, id: IDC_AUDIOMODE, font: FontKind::Owner },
+            ControlSpec { class: w!("STATIC"), text: "Excluded apps".into(), style: static_style, ex_style: 0, x: INSET, y: 524, w: 140, h: 18, id: 0, font: FontKind::Label },
+            ControlSpec { class: w!("STATIC"), text: "Used when system audio is “All except listed apps”.".into(), style: static_style, ex_style: 0, x: INSET, y: 542, w: 144, h: 32, id: IDC_HINT_EXCLUDE, font: FontKind::Hint },
+            ControlSpec { class: w!("LISTBOX"), text: cfg.audio_exclude.join("\r\n"), style: list_box, ex_style: 0, x: COL_X + 1, y: 525, w: 398, h: 52, id: IDC_EXCLUDE, font: FontKind::List },
+            ControlSpec { class: w!("BUTTON"), text: "Add app…".into(), style: owner_btn, ex_style: 0, x: 602, y: 524, w: 74, h: 25, id: IDC_EXCLUDE_ADD, font: FontKind::Owner },
+            ControlSpec { class: w!("BUTTON"), text: "Remove".into(), style: owner_btn, ex_style: 0, x: 602, y: 553, w: 74, h: 25, id: IDC_EXCLUDE_REM, font: FontKind::Owner },
+            // ---- 04 Games ---------------------------------------------------------
+            ControlSpec { class: w!("STATIC"), text: "Allowlist".into(), style: static_style, ex_style: 0, x: INSET, y: 644, w: 70, h: 18, id: 0, font: FontKind::Label },
+            ControlSpec { class: w!("STATIC"), text: "Empty = any fullscreen game".into(), style: static_style, ex_style: 0, x: 112, y: 646, w: 180, h: 16, id: IDC_HINT_ALLOW, font: FontKind::Hint },
+            ControlSpec { class: w!("STATIC"), text: "Blocklist".into(), style: static_style, ex_style: 0, x: 376, y: 644, w: 70, h: 18, id: 0, font: FontKind::Label },
+            ControlSpec { class: w!("STATIC"), text: "Never captured".into(), style: static_style, ex_style: 0, x: 444, y: 646, w: 150, h: 16, id: IDC_HINT_BLOCK, font: FontKind::Hint },
+            ControlSpec { class: w!("LISTBOX"), text: cfg.allowlist.join("\r\n"), style: list_box, ex_style: 0, x: 45, y: 669, w: 232, h: 44, id: IDC_ALLOW, font: FontKind::List },
+            ControlSpec { class: w!("BUTTON"), text: "Add app…".into(), style: owner_btn, ex_style: 0, x: 284, y: 668, w: 72, h: 22, id: IDC_ALLOW_ADD, font: FontKind::Owner },
+            ControlSpec { class: w!("BUTTON"), text: "Remove".into(), style: owner_btn, ex_style: 0, x: 284, y: 692, w: 72, h: 22, id: IDC_ALLOW_REM, font: FontKind::Owner },
+            ControlSpec { class: w!("LISTBOX"), text: cfg.blocklist.join("\r\n"), style: list_box, ex_style: 0, x: 377, y: 669, w: 220, h: 44, id: IDC_BLOCK, font: FontKind::List },
+            ControlSpec { class: w!("BUTTON"), text: "Add app…".into(), style: owner_btn, ex_style: 0, x: 604, y: 668, w: 72, h: 22, id: IDC_BLOCK_ADD, font: FontKind::Owner },
+            ControlSpec { class: w!("BUTTON"), text: "Remove".into(), style: owner_btn, ex_style: 0, x: 604, y: 692, w: 72, h: 22, id: IDC_BLOCK_REM, font: FontKind::Owner },
+            // ---- Bottom bar -------------------------------------------------------
+            ControlSpec { class: w!("BUTTON"), text: "Start ringclip when Windows starts".into(), style: owner_btn, ex_style: 0, x: PAD, y: 752, w: 420, h: 22, id: IDC_AUTOSTART, font: FontKind::Owner },
+            ControlSpec { class: w!("BUTTON"), text: "Save changes".into(), style: owner_btn, ex_style: 0, x: 444, y: 746, w: 136, h: 34, id: IDC_SAVE, font: FontKind::Owner },
+            ControlSpec { class: w!("BUTTON"), text: "Cancel".into(), style: owner_btn, ex_style: 0, x: 588, y: 746, w: 104, h: 34, id: IDC_CANCEL, font: FontKind::Owner },
         ];
         for spec in &specs {
-            create_control(hwnd, hinstance.into(), spec);
+            let ctl = create_control(hwnd, hinstance.into(), spec);
+            if let Some(ctl) = ctl {
+                if spec.id == IDC_HOTKEY {
+                    let old = SetWindowLongPtrW(
+                        ctl,
+                        GWLP_WNDPROC,
+                        hotkey_edit_proc as *const () as isize,
+                    );
+                    HOTKEY_OLD_PROC.store(old, Ordering::Relaxed);
+                } else if spec.id == IDC_RECORD_HOTKEY {
+                    let old = SetWindowLongPtrW(
+                        ctl,
+                        GWLP_WNDPROC,
+                        hotkey_edit_proc as *const () as isize,
+                    );
+                    RECORD_OLD_PROC.store(old, Ordering::Relaxed);
+                }
+            }
         }
-        let _ = child;
         // Fill the app lists from the config.
         fill_listbox(hwnd, IDC_EXCLUDE, &cfg.audio_exclude);
         fill_listbox(hwnd, IDC_ALLOW, &cfg.allowlist);
         fill_listbox(hwnd, IDC_BLOCK, &cfg.blocklist);
-        // The excluded-apps list only applies in "All except listed apps" mode.
-        update_audio_controls(hwnd);
-        // Hotkey boxes: keys pressed inside the edit control become the hotkey.
-        if let Ok(edit) = GetDlgItem(Some(hwnd), IDC_HOTKEY) {
-            let old = SetWindowLongPtrW(
-                edit,
-                GWLP_WNDPROC,
-                hotkey_edit_proc as *const () as isize,
-            );
-            HOTKEY_OLD_PROC.store(old, Ordering::Relaxed);
-        }
-        if let Ok(edit) = GetDlgItem(Some(hwnd), IDC_RECORD_HOTKEY) {
-            let old = SetWindowLongPtrW(
-                edit,
-                GWLP_WNDPROC,
-                hotkey_edit_proc as *const () as isize,
-            );
-            RECORD_OLD_PROC.store(old, Ordering::Relaxed);
-        }
-        // Microphone devices: first entry is the default microphone.
-        if let Ok(combo) = GetDlgItem(Some(hwnd), IDC_MICDEV) {
-            let devices = list_microphones();
-            let default_item = wide("(Default microphone)");
-            SendMessageW(
-                combo,
-                CB_ADDSTRING,
-                Some(WPARAM(0)),
-                Some(LPARAM(default_item.as_ptr() as isize)),
-            );
-            let mut selected = 0isize;
-            for (i, (id, name)) in devices.iter().enumerate() {
-                let item = wide(name);
-                SendMessageW(
-                    combo,
-                    CB_ADDSTRING,
-                    Some(WPARAM(0)),
-                    Some(LPARAM(item.as_ptr() as isize)),
-                );
-                if !cfg.microphone_device.is_empty() && *id == cfg.microphone_device {
-                    selected = (i + 1) as isize;
-                }
+        // Microphone devices: index 0 is the default microphone.
+        let devices = list_microphones();
+        let mut mic_index = 0usize;
+        let mut ids = Vec::with_capacity(devices.len());
+        let mut names = Vec::with_capacity(devices.len());
+        for (i, (id, name)) in devices.iter().enumerate() {
+            if !cfg.microphone_device.is_empty() && *id == cfg.microphone_device {
+                mic_index = i + 1;
             }
-            if let Ok(mut ids) = MIC_IDS.lock() {
-                *ids = devices.into_iter().map(|(id, _)| id).collect();
-            }
-            SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(selected as usize)), Some(LPARAM(0)));
+            ids.push(id.clone());
+            names.push(name.clone());
         }
-        // Microphone mode combo box.
-        if let Ok(combo) = GetDlgItem(Some(hwnd), IDC_MICMODE) {
-            for mode in MIC_MODES {
-                let item = wide(mode.label());
-                SendMessageW(
-                    combo,
-                    CB_ADDSTRING,
-                    Some(WPARAM(0)),
-                    Some(LPARAM(item.as_ptr() as isize)),
-                );
-            }
-            let idx = MIC_MODES
-                .iter()
-                .position(|&m| m == cfg.mic_mode)
-                .unwrap_or(0) as isize;
-            SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(idx as usize)), Some(LPARAM(0)));
+        if let Ok(mut guard) = MIC_IDS.lock() {
+            *guard = ids;
         }
-        // System audio mode combo box.
-        if let Ok(combo) = GetDlgItem(Some(hwnd), IDC_AUDIOMODE) {
-            for mode in AUDIO_MODES {
-                let item = wide(mode.label());
-                SendMessageW(
-                    combo,
-                    CB_ADDSTRING,
-                    Some(WPARAM(0)),
-                    Some(LPARAM(item.as_ptr() as isize)),
-                );
-            }
-            let idx = AUDIO_MODES
-                .iter()
-                .position(|&m| m == cfg.audio_mode)
-                .unwrap_or(0) as isize;
-            SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(idx as usize)), Some(LPARAM(0)));
+        if let Ok(mut guard) = MIC_NAMES.lock() {
+            *guard = names;
         }
-        // Start with Windows: the registry is the source of truth.
-        if let Ok(autostart_check) = GetDlgItem(Some(hwnd), IDC_AUTOSTART) {
-            let check = if autostart::is_enabled() { 1isize } else { 0 };
-            SendMessageW(
-                autostart_check,
-                BM_SETCHECK,
-                Some(WPARAM(check as usize)),
-                Some(LPARAM(0)),
-            );
-        }
+        // Initial choice values.
+        let buffer_index = BUFFER_CHOICES
+            .iter()
+            .position(|&s| s == cfg.buffer_secs)
+            .unwrap_or(1);
+        set_choice_by_id(hwnd, IDC_BUFFER, buffer_index);
+        set_choice_by_id(hwnd, IDC_MICDEV, mic_index);
+        let mic_mode_index = MIC_MODES.iter().position(|&m| m == cfg.mic_mode).unwrap_or(0);
+        set_choice_by_id(hwnd, IDC_MICMODE, mic_mode_index);
+        let audio_index = AUDIO_MODES
+            .iter()
+            .position(|&m| m == cfg.audio_mode)
+            .unwrap_or(0);
+        set_choice_by_id(hwnd, IDC_AUDIOMODE, audio_index);
         // Output folder: show the effective default when config is empty.
         if let Ok(edit_hwnd) = GetDlgItem(Some(hwnd), IDC_OUTPUT) {
             let shown = if cfg.output_dir.is_empty() {
@@ -395,32 +1018,42 @@ unsafe fn build_controls(hwnd: HWND, cfg: &Config) {
             };
             set_text(edit_hwnd, &shown);
         }
-        // Buffer combobox entries and current selection.
-        if let Ok(combo) = GetDlgItem(Some(hwnd), IDC_BUFFER) {
-            for secs in BUFFER_CHOICES {
-                let item = wide(&buffer_label(secs));
-                SendMessageW(
-                    combo,
-                    CB_ADDSTRING,
-                    Some(WPARAM(0)),
-                    Some(LPARAM(item.as_ptr() as isize)),
-                );
-            }
-            let idx = BUFFER_CHOICES
-                .iter()
-                .position(|&s| s == cfg.buffer_secs)
-                .unwrap_or(1) as isize;
-            SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(idx as usize)), Some(LPARAM(0)));
-        }
-        if let Ok(mic) = GetDlgItem(Some(hwnd), IDC_MIC) {
-            let check = if cfg.microphone { 1isize } else { 0 };
-            SendMessageW(mic, BM_SETCHECK, Some(WPARAM(check as usize)), Some(LPARAM(0)));
-        }
+        // Checkbox states.
+        set_check_by_id(hwnd, IDC_MIC, cfg.microphone);
+        set_check_by_id(hwnd, IDC_DESKTOP, cfg.capture_desktop);
+        set_check_by_id(hwnd, IDC_AUTOSTART, autostart::is_enabled());
         update_audio_controls(hwnd);
-        if let Ok(desktop) = GetDlgItem(Some(hwnd), IDC_DESKTOP) {
-            let check = if cfg.capture_desktop { 1isize } else { 0 };
-            SendMessageW(desktop, BM_SETCHECK, Some(WPARAM(check as usize)), Some(LPARAM(0)));
+    }
+}
+
+/// Checkbox state lives in the control's user data (1 = checked).
+unsafe fn get_check(ctl: HWND) -> bool {
+    unsafe { GetWindowLongPtrW(ctl, GWLP_USERDATA) != 0 }
+}
+
+unsafe fn get_check_by_id(hwnd: HWND, id: i32) -> bool {
+    unsafe {
+        GetDlgItem(Some(hwnd), id)
+            .map(|ctl| get_check(ctl))
+            .unwrap_or(false)
+    }
+}
+
+unsafe fn set_check_by_id(hwnd: HWND, id: i32, on: bool) {
+    if let Ok(ctl) = unsafe { GetDlgItem(Some(hwnd), id) } {
+        unsafe {
+            SetWindowLongPtrW(ctl, GWLP_USERDATA, if on { 1 } else { 0 });
+            let _ = InvalidateRect(Some(ctl), None, false);
         }
+    }
+}
+
+/// Flips a checkbox and repaints it.
+unsafe fn toggle_check(ctl: HWND) {
+    unsafe {
+        let on = !get_check(ctl);
+        SetWindowLongPtrW(ctl, GWLP_USERDATA, if on { 1 } else { 0 });
+        let _ = InvalidateRect(Some(ctl), None, false);
     }
 }
 
@@ -437,27 +1070,592 @@ fn buffer_label(secs: u32) -> String {
 /// excluded-apps box only when "All except listed apps" is chosen.
 unsafe fn update_audio_controls(hwnd: HWND) {
     unsafe {
-        let mic_enabled = GetDlgItem(Some(hwnd), IDC_MIC)
-            .ok()
-            .map(|c| SendMessageW(c, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 != 0)
-            .unwrap_or(false);
+        let mic_enabled = get_check_by_id(hwnd, IDC_MIC);
         for id in [IDC_MICDEV, IDC_MICMODE] {
             if let Ok(ctl) = GetDlgItem(Some(hwnd), id) {
                 let _ = EnableWindow(ctl, mic_enabled);
+                let _ = InvalidateRect(Some(ctl), None, true);
             }
         }
-        let selected = GetDlgItem(Some(hwnd), IDC_AUDIOMODE)
-            .ok()
-            .map(|c| {
-                SendMessageW(c, CB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0 as usize
-            })
-            .unwrap_or(0);
+        let selected = choice_index_by_id(hwnd, IDC_AUDIOMODE);
         let enable = AUDIO_MODES.get(selected) == Some(&AudioMode::Exclude);
         for id in [IDC_EXCLUDE, IDC_EXCLUDE_ADD, IDC_EXCLUDE_REM] {
             if let Ok(ctl) = GetDlgItem(Some(hwnd), id) {
                 let _ = EnableWindow(ctl, enable);
+                let _ = InvalidateRect(Some(ctl), None, true);
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parent-painted brand chrome
+// ---------------------------------------------------------------------------
+
+unsafe fn paint_settings(hwnd: HWND) {
+    unsafe {
+        let mut ps = PAINTSTRUCT::default();
+        let dc = BeginPaint(hwnd, &mut ps);
+        let fonts = ui_fonts();
+        let w = CLIENT_W;
+        let h = CLIENT_H;
+        brand::fill_rect(
+            dc,
+            RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h,
+            },
+            brand::DEEP_INK,
+        );
+        // Vermilion signal rule on the top edge.
+        brand::fill_rect(
+            dc,
+            RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: 3,
+            },
+            brand::VERMILION,
+        );
+        // Eyebrow, editorial title, and short subtitle.
+        brand::draw_text(
+            dc,
+            "NOXES  /  RINGCLIP",
+            RECT {
+                left: PAD,
+                top: 8,
+                right: RIGHT,
+                bottom: 22,
+            },
+            brand::hgdi(fonts.eyebrow),
+            brand::MUTED,
+            DT_SINGLELINE.0 | DT_NOPREFIX.0 | DT_LEFT.0,
+            2,
+        );
+        brand::draw_text(
+            dc,
+            "SETTINGS",
+            RECT {
+                left: PAD,
+                top: 16,
+                right: 400,
+                bottom: 52,
+            },
+            brand::hgdi(fonts.title),
+            brand::CHALK,
+            DT_SINGLELINE.0 | DT_NOPREFIX.0 | DT_LEFT.0,
+            1,
+        );
+        brand::draw_text(
+            dc,
+            "Capture, audio, and games.",
+            RECT {
+                left: w / 2,
+                top: 26,
+                right: RIGHT,
+                bottom: 46,
+            },
+            brand::hgdi(fonts.hint),
+            brand::MUTED,
+            TEXT_LINE | DT_RIGHT.0,
+            0,
+        );
+        // Carbon cards: raised surfaces with a thin Graphite border.
+        for (x, y, cw, ch) in CARDS {
+            brand::plate(
+                dc,
+                RECT {
+                    left: x,
+                    top: y,
+                    right: x + cw,
+                    bottom: y + ch,
+                },
+                brand::CARBON,
+                Some(brand::GRAPHITE),
+                CARD_RADIUS,
+            );
+        }
+        // Numbered card titles: 01 / CLIP CONTROLS.
+        for (y, number, name) in SECTIONS {
+            brand::draw_text(
+                dc,
+                number,
+                RECT {
+                    left: INSET,
+                    top: y,
+                    right: INSET + 28,
+                    bottom: y + 22,
+                },
+                brand::hgdi(fonts.section),
+                brand::VERMILION,
+                DT_SINGLELINE.0 | DT_NOPREFIX.0 | DT_LEFT.0,
+                1,
+            );
+            brand::draw_text(
+                dc,
+                name,
+                RECT {
+                    left: INSET + 28,
+                    top: y,
+                    right: RIGHT - 12,
+                    bottom: y + 22,
+                },
+                brand::hgdi(fonts.section),
+                brand::CHALK,
+                DT_SINGLELINE.0 | DT_NOPREFIX.0 | DT_LEFT.0,
+                1,
+            );
+        }
+        // One-line hint on the first card's title row.
+        brand::draw_text(
+            dc,
+            "Click a hotkey box, then press the keys.",
+            RECT {
+                left: 300,
+                top: 66,
+                right: RIGHT - 12,
+                bottom: 88,
+            },
+            brand::hgdi(fonts.hint),
+            brand::MUTED,
+            TEXT_LINE | DT_RIGHT.0,
+            0,
+        );
+        // Frames for the edit and list controls (children sit 1 px inside).
+        for (x, y, fw, fh) in FRAMES {
+            brand::frame(
+                dc,
+                RECT {
+                    left: x,
+                    top: y,
+                    right: x + fw,
+                    bottom: y + fh,
+                },
+                brand::GRAPHITE,
+                1,
+            );
+        }
+        // Footer hairline above the bottom bar.
+        brand::fill_rect(
+            dc,
+            RECT {
+                left: PAD,
+                top: 740,
+                right: RIGHT,
+                bottom: 741,
+            },
+            brand::GRAPHITE,
+        );
+        let _ = EndPaint(hwnd, &ps);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Owner-drawn controls
+// ---------------------------------------------------------------------------
+
+unsafe fn on_draw_item(lparam: LPARAM) -> bool {
+    unsafe {
+        if lparam.0 == 0 {
+            return false;
+        }
+        let d = &*(lparam.0 as *const DRAWITEMSTRUCT);
+        let id = d.CtlID as i32;
+        if d.CtlType == ODT_BUTTON {
+            if is_check_id(id) {
+                draw_checkbox(d);
+            } else if is_choice_id(id) {
+                draw_choice(d);
+            } else {
+                draw_push_button(d);
+            }
+            true
+        } else if d.CtlType == ODT_LISTBOX {
+            draw_list_item(d);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+unsafe fn on_measure_item(lparam: LPARAM) -> LRESULT {
+    unsafe {
+        if lparam.0 == 0 {
+            return LRESULT(0);
+        }
+        let m = &mut *(lparam.0 as *mut MEASUREITEMSTRUCT);
+        if m.CtlType == ODT_LISTBOX {
+            m.itemHeight = LIST_ITEM_H as u32;
+            LRESULT(1)
+        } else {
+            LRESULT(0)
+        }
+    }
+}
+
+fn inset_rect(rc: RECT, by: i32) -> RECT {
+    RECT {
+        left: rc.left + by,
+        top: rc.top + by,
+        right: rc.right - by,
+        bottom: rc.bottom - by,
+    }
+}
+
+unsafe fn draw_push_button(d: &DRAWITEMSTRUCT) {
+    unsafe {
+        let st = d.itemState.0;
+        let pressed = st & ODS_SELECTED.0 != 0;
+        let disabled = st & (ODS_DISABLED.0 | ODS_GRAYED.0) != 0;
+        let focus = st & ODS_FOCUS.0 != 0;
+        let primary = d.CtlID as i32 == IDC_SAVE;
+        let label = get_text(d.hwndItem);
+        let fonts = ui_fonts();
+        let font = if d.rcItem.bottom - d.rcItem.top <= 26 {
+            fonts.button_small
+        } else {
+            fonts.button
+        };
+        let (bg, border, fg) = if disabled {
+            (brand::CARBON_HOVER, Some(brand::GRAPHITE), brand::DISABLED)
+        } else if primary {
+            (
+                if pressed {
+                    brand::VERMILION_DEEP
+                } else {
+                    brand::VERMILION
+                },
+                None,
+                brand::DEEP_INK,
+            )
+        } else {
+            // Secondary action: raised Carbon surface with a visible border.
+            (
+                if pressed {
+                    brand::DEEP_INK
+                } else {
+                    brand::CARBON_HOVER
+                },
+                Some(if pressed {
+                    brand::MUTED
+                } else {
+                    brand::GRAPHITE
+                }),
+                brand::CHALK,
+            )
+        };
+        brand::plate(d.hDC, d.rcItem, bg, border, RADIUS);
+        brand::draw_text(
+            d.hDC,
+            &label,
+            d.rcItem,
+            brand::hgdi(font),
+            fg,
+            TEXT_LINE | DT_CENTER.0,
+            0,
+        );
+        if focus && !disabled {
+            // Visible 2 px Chalk focus outline, offset inside the control.
+            brand::frame(d.hDC, inset_rect(d.rcItem, 3), brand::CHALK, 2);
+        }
+    }
+}
+
+/// Value choice field: recessed Deep Ink surface with the current value on
+/// the left and a chevron on the right. A click opens the dropdown list.
+unsafe fn draw_choice(d: &DRAWITEMSTRUCT) {
+    unsafe {
+        let st = d.itemState.0;
+        let pressed = st & ODS_SELECTED.0 != 0;
+        let disabled = st & (ODS_DISABLED.0 | ODS_GRAYED.0) != 0;
+        let focus = st & ODS_FOCUS.0 != 0;
+        let bg = if pressed {
+            brand::CARBON_HOVER
+        } else {
+            brand::DEEP_INK
+        };
+        brand::plate(d.hDC, d.rcItem, bg, Some(brand::GRAPHITE), RADIUS);
+        let text = get_text(d.hwndItem);
+        brand::draw_text(
+            d.hDC,
+            &text,
+            RECT {
+                left: d.rcItem.left + 10,
+                top: d.rcItem.top,
+                right: d.rcItem.right - 24,
+                bottom: d.rcItem.bottom,
+            },
+            brand::hgdi(ui_fonts().choice),
+            if disabled {
+                brand::DISABLED
+            } else {
+                brand::CHALK
+            },
+            TEXT_LINE | DT_LEFT.0 | DT_END_ELLIPSIS.0,
+            0,
+        );
+        draw_chevron(
+            d.hDC,
+            d.rcItem.right - 14,
+            (d.rcItem.top + d.rcItem.bottom) / 2,
+            if disabled {
+                brand::DISABLED
+            } else {
+                brand::MUTED
+            },
+        );
+        if focus && !disabled {
+            brand::frame(d.hDC, inset_rect(d.rcItem, 3), brand::CHALK, 2);
+        }
+    }
+}
+
+/// Filled Deep Ink tick mark inside a 16 px checkbox.
+unsafe fn draw_tick(dc: HDC, box_rc: RECT) {
+    unsafe {
+        let s = (box_rc.right - box_rc.left) as f32 / 16.0;
+        let px = |x: f32| (box_rc.left as f32 + x * s).round() as i32;
+        let py = |y: f32| (box_rc.top as f32 + y * s).round() as i32;
+        let points = [
+            POINT { x: px(2.4), y: py(7.8) },
+            POINT { x: px(3.8), y: py(6.4) },
+            POINT { x: px(7.0), y: py(9.6) },
+            POINT { x: px(12.2), y: py(4.4) },
+            POINT { x: px(13.6), y: py(5.8) },
+            POINT { x: px(7.0), y: py(12.4) },
+        ];
+        let null_pen = GetStockObject(NULL_PEN);
+        let old_pen = SelectObject(dc, null_pen);
+        let brush = CreateSolidBrush(COLORREF(brand::DEEP_INK));
+        let old_brush = SelectObject(dc, HGDIOBJ(brush.0));
+        let _ = Polygon(dc, &points);
+        SelectObject(dc, old_brush);
+        SelectObject(dc, old_pen);
+        let _ = DeleteObject(HGDIOBJ(brush.0));
+    }
+}
+
+unsafe fn draw_checkbox(d: &DRAWITEMSTRUCT) {
+    unsafe {
+        let st = d.itemState.0;
+        let disabled = st & (ODS_DISABLED.0 | ODS_GRAYED.0) != 0;
+        let focus = st & ODS_FOCUS.0 != 0;
+        let checked = get_check(d.hwndItem);
+        let rc = d.rcItem;
+        // Paint the full row with the surface under the control first, so no
+        // system button face shows through around the box and label.
+        let surface = if d.CtlID as i32 == IDC_AUTOSTART {
+            brand::DEEP_INK
+        } else {
+            brand::CARBON
+        };
+        brand::fill_rect(d.hDC, rc, surface);
+        let size = 16;
+        let bx = rc.left + 1;
+        let by = rc.top + ((rc.bottom - rc.top) - size) / 2;
+        let box_rc = RECT {
+            left: bx,
+            top: by,
+            right: bx + size,
+            bottom: by + size,
+        };
+        if checked {
+            let fill = if disabled {
+                brand::GRAPHITE
+            } else {
+                brand::VERMILION
+            };
+            brand::fill_round(d.hDC, box_rc, fill, 2);
+            draw_tick(d.hDC, box_rc);
+        } else {
+            brand::plate(d.hDC, box_rc, brand::DEEP_INK, Some(brand::GRAPHITE), 2);
+        }
+        let label = get_text(d.hwndItem);
+        brand::draw_text(
+            d.hDC,
+            &label,
+            RECT {
+                left: box_rc.right + 10,
+                top: rc.top,
+                right: rc.right,
+                bottom: rc.bottom,
+            },
+            brand::hgdi(ui_fonts().label),
+            if disabled {
+                brand::DISABLED
+            } else {
+                brand::CHALK
+            },
+            TEXT_LINE | DT_LEFT.0 | DT_END_ELLIPSIS.0,
+            0,
+        );
+        if focus && !disabled {
+            brand::frame(d.hDC, inset_rect(rc, 1), brand::CHALK, 2);
+        }
+    }
+}
+
+unsafe fn draw_chevron(dc: HDC, cx: i32, cy: i32, color: u32) {
+    unsafe {
+        let pen = CreatePen(PS_SOLID, 1, COLORREF(color));
+        let old = SelectObject(dc, HGDIOBJ(pen.0));
+        let _ = MoveToEx(dc, cx - 4, cy - 2, None);
+        let _ = LineTo(dc, cx, cy + 2);
+        let _ = LineTo(dc, cx + 4, cy - 2);
+        SelectObject(dc, old);
+        let _ = DeleteObject(HGDIOBJ(pen.0));
+    }
+}
+
+fn listbox_text(hwnd: HWND, index: u32) -> String {
+    unsafe {
+        let len = SendMessageW(hwnd, LB_GETTEXTLEN, Some(WPARAM(index as usize)), Some(LPARAM(0))).0;
+        if len < 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; len as usize + 1];
+        let got = SendMessageW(
+            hwnd,
+            LB_GETTEXT,
+            Some(WPARAM(index as usize)),
+            Some(LPARAM(buf.as_mut_ptr() as isize)),
+        )
+        .0;
+        if got < 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buf[..got as usize])
+    }
+}
+
+unsafe fn draw_list_item(d: &DRAWITEMSTRUCT) {
+    unsafe {
+        let st = d.itemState.0;
+        let selected = st & ODS_SELECTED.0 != 0;
+        let disabled = st & (ODS_DISABLED.0 | ODS_GRAYED.0) != 0;
+        let rc = d.rcItem;
+        let bg = if selected {
+            brand::CARBON_HOVER
+        } else {
+            brand::DEEP_INK
+        };
+        brand::fill_rect(d.hDC, rc, bg);
+        if selected {
+            brand::fill_rect(
+                d.hDC,
+                RECT {
+                    left: rc.left,
+                    top: rc.top,
+                    right: rc.left + 2,
+                    bottom: rc.bottom,
+                },
+                brand::VERMILION,
+            );
+        }
+        let text = listbox_text(d.hwndItem, d.itemID);
+        brand::draw_text(
+            d.hDC,
+            &text,
+            RECT {
+                left: rc.left + 10,
+                top: rc.top,
+                right: rc.right - 4,
+                bottom: rc.bottom,
+            },
+            brand::hgdi(ui_fonts().list),
+            if disabled {
+                brand::DISABLED
+            } else {
+                brand::CHALK
+            },
+            TEXT_LINE | DT_LEFT.0 | DT_END_ELLIPSIS.0,
+            0,
+        );
+    }
+}
+
+/// Colors for static labels and the read-only hotkey edit boxes. Labels sit
+/// on Carbon cards; the hotkey boxes are recessed Deep Ink edits.
+unsafe fn color_static(wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        let hdc = HDC(wparam.0 as *mut _);
+        let ctl = HWND(lparam.0 as *mut _);
+        let id = GetDlgCtrlID(ctl);
+        if id == IDC_HOTKEY || id == IDC_RECORD_HOTKEY {
+            return color_edit(wparam, lparam);
+        }
+        let enabled = IsWindowEnabled(ctl).as_bool();
+        let color = if !enabled {
+            brand::DISABLED
+        } else if is_hint_id(id) {
+            brand::MUTED
+        } else {
+            brand::CHALK
+        };
+        let _ = SetBkMode(hdc, windows::Win32::Graphics::Gdi::TRANSPARENT);
+        let _ = SetTextColor(hdc, COLORREF(color));
+        let _ = SetBkColor(hdc, COLORREF(brand::CARBON));
+        LRESULT(carbon_brush().0 as isize)
+    }
+}
+
+/// Colors for editable text boxes (Deep Ink recessed surface).
+unsafe fn color_edit(wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        let hdc = HDC(wparam.0 as *mut _);
+        let ctl = HWND(lparam.0 as *mut _);
+        let enabled = IsWindowEnabled(ctl).as_bool();
+        let _ = SetBkMode(hdc, windows::Win32::Graphics::Gdi::OPAQUE);
+        let _ = SetBkColor(hdc, COLORREF(brand::DEEP_INK));
+        let _ = SetTextColor(
+            hdc,
+            COLORREF(if enabled {
+                brand::CHALK
+            } else {
+                brand::DISABLED
+            }),
+        );
+        LRESULT(deep_ink_brush().0 as isize)
+    }
+}
+
+/// Colors for the owner-drawn list boxes (Deep Ink recessed surface).
+unsafe fn color_listbox(wparam: WPARAM) -> LRESULT {
+    unsafe {
+        let hdc = HDC(wparam.0 as *mut _);
+        let _ = SetBkMode(hdc, windows::Win32::Graphics::Gdi::OPAQUE);
+        let _ = SetBkColor(hdc, COLORREF(brand::DEEP_INK));
+        let _ = SetTextColor(hdc, COLORREF(brand::CHALK));
+        LRESULT(deep_ink_brush().0 as isize)
+    }
+}
+
+/// Background erase color for owner-drawn buttons. Owner-drawn checkboxes and
+/// buttons still erase their client area first; giving them the surface color
+/// behind the control prevents light system faces from flashing through.
+unsafe fn color_btn(wparam: WPARAM, lparam: LPARAM, settings: bool) -> LRESULT {
+    unsafe {
+        let hdc = HDC(wparam.0 as *mut _);
+        let ctl = HWND(lparam.0 as *mut _);
+        let id = GetDlgCtrlID(ctl);
+        let on_deep_ink = !settings || matches!(id, IDC_AUTOSTART | IDC_SAVE | IDC_CANCEL);
+        let color = if on_deep_ink {
+            brand::DEEP_INK
+        } else {
+            brand::CARBON
+        };
+        let _ = SetBkMode(hdc, windows::Win32::Graphics::Gdi::OPAQUE);
+        let _ = SetBkColor(hdc, COLORREF(color));
+        let brush = if on_deep_ink {
+            deep_ink_brush()
+        } else {
+            carbon_brush()
+        };
+        LRESULT(brush.0 as isize)
     }
 }
 
@@ -674,19 +1872,22 @@ unsafe fn open_app_picker(owner: HWND, apps: &[String]) -> Vec<String> {
                 pcwstr(&class_name),
                 Some(picker_proc),
                 hinstance,
-                COLOR_3DFACE.0,
+                windows::Win32::Graphics::Gdi::COLOR_3DFACE.0,
             );
         });
-        let title = wide("Add apps");
+        let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;
+        let (win_w, win_h) =
+            window_size_for_client(style, WINDOW_EX_STYLE(0), PICKER_CLIENT_W, PICKER_CLIENT_H);
+        let title = wide("RINGCLIP — Add apps");
         let hwnd = match CreateWindowExW(
             WINDOW_EX_STYLE(0),
             pcwstr(&class_name),
             pcwstr(&title),
-            WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+            style,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            PICKER_W,
-            PICKER_H,
+            win_w,
+            win_h,
             Some(owner),
             None,
             Some(hinstance.into()),
@@ -698,13 +1899,13 @@ unsafe fn open_app_picker(owner: HWND, apps: &[String]) -> Vec<String> {
                 return Vec::new();
             }
         };
-        ensure_ui_font();
+        brand_window(hwnd);
         build_picker_controls(hwnd, hinstance.into(), apps);
         // Center on the settings window.
-        let mut rc = windows::Win32::Foundation::RECT::default();
+        let mut rc = RECT::default();
         if GetWindowRect(owner, &mut rc).is_ok() {
-            let x = rc.left + ((rc.right - rc.left) - PICKER_W) / 2;
-            let y = rc.top + ((rc.bottom - rc.top) - PICKER_H) / 2;
+            let x = rc.left + ((rc.right - rc.left) - win_w) / 2;
+            let y = rc.top + ((rc.bottom - rc.top) - win_h) / 2;
             let _ = SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
         }
         let _ = EnableWindow(owner, false);
@@ -732,19 +1933,18 @@ unsafe fn open_app_picker(owner: HWND, apps: &[String]) -> Vec<String> {
 unsafe fn build_picker_controls(hwnd: HWND, hinstance: HINSTANCE, apps: &[String]) {
     unsafe {
         let child = WS_CHILD.0 | WS_VISIBLE.0;
-        let btn = child | BS_PUSHBUTTON as u32;
-        let defbtn = child | BS_DEFPUSHBUTTON as u32;
+        let owner_btn = child | BS_OWNERDRAW as u32 | WS_TABSTOP.0;
         let list_style = child
             | WS_VSCROLL.0
-            | WS_BORDER.0
             | LBS_NOINTEGRALHEIGHT as u32
             | LBS_EXTENDEDSEL as u32
-            | LBS_NOTIFY as u32;
+            | LBS_NOTIFY as u32
+            | LBS_OWNERDRAWFIXED as u32
+            | LBS_HASSTRINGS as u32;
         let specs: Vec<ControlSpec> = vec![
-            ControlSpec { class: w!("STATIC"), text: "Open apps (click one or more, then press Add):".into(), style: child, ex_style: 0, x: 14, y: 12, w: 312, h: 18, id: 0 },
-            ControlSpec { class: w!("LISTBOX"), text: String::new(), style: list_style, ex_style: WS_EX_CLIENTEDGE.0, x: 14, y: 32, w: 312, h: 320, id: IDC_PICKER_LIST },
-            ControlSpec { class: w!("BUTTON"), text: "Add".into(), style: defbtn, ex_style: 0, x: 148, y: 362, w: 84, h: 28, id: IDC_SAVE },
-            ControlSpec { class: w!("BUTTON"), text: "Cancel".into(), style: btn, ex_style: 0, x: 242, y: 362, w: 84, h: 28, id: IDC_CANCEL },
+            ControlSpec { class: w!("LISTBOX"), text: String::new(), style: list_style, ex_style: 0, x: PICKER_PAD + 1, y: 89, w: 338, h: 296, id: IDC_PICKER_LIST, font: FontKind::List },
+            ControlSpec { class: w!("BUTTON"), text: "Add".into(), style: owner_btn, ex_style: 0, x: 168, y: 404, w: 92, h: 34, id: IDC_SAVE, font: FontKind::Owner },
+            ControlSpec { class: w!("BUTTON"), text: "Cancel".into(), style: owner_btn, ex_style: 0, x: 268, y: 404, w: 92, h: 34, id: IDC_CANCEL, font: FontKind::Owner },
         ];
         for spec in &specs {
             create_control(hwnd, hinstance, spec);
@@ -754,6 +1954,100 @@ unsafe fn build_picker_controls(hwnd: HWND, hinstance: HINSTANCE, apps: &[String
                 add_listbox_item(list, app);
             }
         }
+    }
+}
+
+unsafe fn paint_picker(hwnd: HWND) {
+    unsafe {
+        let mut ps = PAINTSTRUCT::default();
+        let dc = BeginPaint(hwnd, &mut ps);
+        let fonts = ui_fonts();
+        let w = PICKER_CLIENT_W;
+        let h = PICKER_CLIENT_H;
+        brand::fill_rect(
+            dc,
+            RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h,
+            },
+            brand::DEEP_INK,
+        );
+        brand::fill_rect(
+            dc,
+            RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: 3,
+            },
+            brand::VERMILION,
+        );
+        brand::draw_text(
+            dc,
+            "NOXES  /  RINGCLIP",
+            RECT {
+                left: PICKER_PAD,
+                top: 8,
+                right: w - PICKER_PAD,
+                bottom: 22,
+            },
+            brand::hgdi(fonts.eyebrow),
+            brand::MUTED,
+            DT_SINGLELINE.0 | DT_NOPREFIX.0 | DT_LEFT.0,
+            2,
+        );
+        brand::draw_text(
+            dc,
+            "ADD APPS",
+            RECT {
+                left: PICKER_PAD,
+                top: 14,
+                right: w - PICKER_PAD,
+                bottom: 48,
+            },
+            brand::hgdi(fonts.picker_title),
+            brand::CHALK,
+            DT_SINGLELINE.0 | DT_NOPREFIX.0 | DT_LEFT.0,
+            1,
+        );
+        brand::fill_rect(
+            dc,
+            RECT {
+                left: PICKER_PAD,
+                top: 56,
+                right: w - PICKER_PAD,
+                bottom: 57,
+            },
+            brand::GRAPHITE,
+        );
+        brand::draw_text(
+            dc,
+            "Open apps. Select one or more, then press Add.",
+            RECT {
+                left: PICKER_PAD,
+                top: 66,
+                right: w - PICKER_PAD,
+                bottom: 82,
+            },
+            brand::hgdi(fonts.hint),
+            brand::MUTED,
+            TEXT_LINE | DT_LEFT.0,
+            0,
+        );
+        brand::frame(
+            dc,
+            RECT {
+                left: PICKER_PAD,
+                top: 88,
+                right: PICKER_PAD + 340,
+                bottom: 386,
+            },
+            brand::GRAPHITE,
+            1,
+        );
+        let _ = EndPaint(hwnd, &ps);
     }
 }
 
@@ -783,16 +2077,6 @@ unsafe fn picker_accept(hwnd: HWND) {
     }
 }
 
-unsafe fn paint_on_face(wparam: WPARAM) -> LRESULT {
-    unsafe {
-        let hdc = HDC(wparam.0 as *mut _);
-        let _ = SetBkMode(hdc, TRANSPARENT);
-        let _ = SetTextColor(hdc, COLORREF(GetSysColor(COLOR_WINDOWTEXT)));
-        let _ = SetBkColor(hdc, COLORREF(GetSysColor(COLOR_3DFACE)));
-        LRESULT(GetSysColorBrush(COLOR_3DFACE).0 as isize)
-    }
-}
-
 unsafe extern "system" fn picker_proc(
     hwnd: HWND,
     msg: u32,
@@ -801,13 +2085,28 @@ unsafe extern "system" fn picker_proc(
 ) -> LRESULT {
     unsafe {
         match msg {
-            WM_CTLCOLORSTATIC => paint_on_face(wparam),
+            WM_PAINT => {
+                paint_picker(hwnd);
+                LRESULT(0)
+            }
+            WM_ERASEBKGND => LRESULT(1),
+            WM_CTLCOLORSTATIC => color_static(wparam, lparam),
+            WM_CTLCOLORLISTBOX => color_listbox(wparam),
+            WM_CTLCOLORBTN => color_btn(wparam, lparam, false),
+            WM_DRAWITEM => {
+                if on_draw_item(lparam) {
+                    LRESULT(1)
+                } else {
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+            }
+            WM_MEASUREITEM => on_measure_item(lparam),
             WM_COMMAND => {
                 let id = (wparam.0 & 0xFFFF) as i32;
                 let code = ((wparam.0 >> 16) & 0xFFFF) as u16;
-                if id == IDC_SAVE {
+                if id == IDC_SAVE && code == BN_CLICKED_CODE {
                     picker_accept(hwnd);
-                } else if id == IDC_CANCEL {
+                } else if id == IDC_CANCEL && code == BN_CLICKED_CODE {
                     let _ = DestroyWindow(hwnd);
                 } else if id == IDC_PICKER_LIST && code == LBN_DBLCLK_CODE {
                     picker_accept(hwnd);
@@ -977,54 +2276,37 @@ unsafe fn save_settings(hwnd: HWND) -> bool {
         let mut cfg = shared.config.clone();
         cfg.hotkey = hotkey.label();
         cfg.record_hotkey = record_hotkey.label();
-        if let Ok(combo) = GetDlgItem(Some(hwnd), IDC_BUFFER) {
-            let idx = SendMessageW(combo, CB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0;
-            if idx >= 0 && (idx as usize) < BUFFER_CHOICES.len() {
-                cfg.buffer_secs = BUFFER_CHOICES[idx as usize];
-            }
+        if let Some(&secs) = BUFFER_CHOICES.get(choice_index_by_id(hwnd, IDC_BUFFER)) {
+            cfg.buffer_secs = secs;
         }
         if let Ok(edit) = GetDlgItem(Some(hwnd), IDC_OUTPUT) {
             cfg.output_dir = get_text(edit).trim().to_string();
         }
-        if let Ok(combo) = GetDlgItem(Some(hwnd), IDC_AUDIOMODE) {
-            let idx = SendMessageW(combo, CB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0;
-            if idx >= 0 && (idx as usize) < AUDIO_MODES.len() {
-                cfg.audio_mode = AUDIO_MODES[idx as usize];
-            }
+        if let Some(&mode) = AUDIO_MODES.get(choice_index_by_id(hwnd, IDC_AUDIOMODE)) {
+            cfg.audio_mode = mode;
         }
         cfg.audio_exclude = read_listbox(hwnd, IDC_EXCLUDE);
         cfg.allowlist = read_listbox(hwnd, IDC_ALLOW);
         cfg.blocklist = read_listbox(hwnd, IDC_BLOCK);
-        if let Ok(desktop) = GetDlgItem(Some(hwnd), IDC_DESKTOP) {
-            cfg.capture_desktop = SendMessageW(desktop, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 != 0;
+        cfg.capture_desktop = get_check_by_id(hwnd, IDC_DESKTOP);
+        cfg.microphone = get_check_by_id(hwnd, IDC_MIC);
+        if let Some(&mode) = MIC_MODES.get(choice_index_by_id(hwnd, IDC_MICMODE)) {
+            cfg.mic_mode = mode;
         }
-        if let Ok(mic) = GetDlgItem(Some(hwnd), IDC_MIC) {
-            cfg.microphone = SendMessageW(mic, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 != 0;
-        }
-        if let Ok(combo) = GetDlgItem(Some(hwnd), IDC_MICMODE) {
-            let idx = SendMessageW(combo, CB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0;
-            if idx >= 0 && (idx as usize) < MIC_MODES.len() {
-                cfg.mic_mode = MIC_MODES[idx as usize];
-            }
-        }
-        if let Ok(combo) = GetDlgItem(Some(hwnd), IDC_MICDEV) {
-            let idx = SendMessageW(combo, CB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0;
-            cfg.microphone_device = if idx > 0 {
-                MIC_IDS
-                    .lock()
-                    .ok()
-                    .and_then(|ids| ids.get((idx - 1) as usize).cloned())
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            };
-        }
-        if let Ok(check) = GetDlgItem(Some(hwnd), IDC_AUTOSTART) {
-            let enabled = SendMessageW(check, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 != 0;
-            if let Err(msg) = autostart::set_enabled(enabled) {
-                show_error(hwnd, &format!("Cannot change the Windows startup setting:\n{msg}"));
-                return false;
-            }
+        let mic_idx = choice_index_by_id(hwnd, IDC_MICDEV);
+        cfg.microphone_device = if mic_idx > 0 {
+            MIC_IDS
+                .lock()
+                .ok()
+                .and_then(|ids| ids.get(mic_idx - 1).cloned())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let autostart_on = get_check_by_id(hwnd, IDC_AUTOSTART);
+        if let Err(msg) = autostart::set_enabled(autostart_on) {
+            show_error(hwnd, &format!("Cannot change the Windows startup setting:\n{msg}"));
+            return false;
         }
         cfg.normalize();
         match (shared.callbacks.on_save_settings)(cfg.clone()) {
@@ -1047,7 +2329,7 @@ unsafe fn save_settings(hwnd: HWND) -> bool {
 
 unsafe fn show_error(owner: HWND, message: &str) {
     let text = wide(message);
-    let caption = wide("ringclip");
+    let caption = wide("RINGCLIP");
     unsafe {
         MessageBoxW(
             Some(owner),
@@ -1066,16 +2348,41 @@ unsafe extern "system" fn settings_proc(
 ) -> LRESULT {
     unsafe {
         match msg {
-            // Labels and group frames paint directly on the window face color.
-            WM_CTLCOLORSTATIC => paint_on_face(wparam),
+            WM_PAINT => {
+                paint_settings(hwnd);
+                LRESULT(0)
+            }
+            WM_ERASEBKGND => LRESULT(1),
+            // Labels (and read-only hotkey boxes) paint on the brand surfaces.
+            WM_CTLCOLORSTATIC => color_static(wparam, lparam),
+            WM_CTLCOLOREDIT => color_edit(wparam, lparam),
+            WM_CTLCOLORLISTBOX => color_listbox(wparam),
+            WM_CTLCOLORBTN => color_btn(wparam, lparam, true),
+            WM_DRAWITEM => {
+                if on_draw_item(lparam) {
+                    LRESULT(1)
+                } else {
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+            }
+            WM_MEASUREITEM => on_measure_item(lparam),
             WM_COMMAND => {
                 let id = (wparam.0 & 0xFFFF) as i32;
                 let code = ((wparam.0 >> 16) & 0xFFFF) as u16;
-                if id == IDC_AUDIOMODE && code == CBN_SELCHANGE_CODE {
-                    update_audio_controls(hwnd);
-                    return LRESULT(0);
-                }
                 if code == BN_CLICKED_CODE {
+                    if is_check_id(id) {
+                        if let Ok(ctl) = GetDlgItem(Some(hwnd), id) {
+                            toggle_check(ctl);
+                        }
+                        if id == IDC_MIC {
+                            update_audio_controls(hwnd);
+                        }
+                        return LRESULT(0);
+                    }
+                    if is_choice_id(id) {
+                        open_dropdown(hwnd, id);
+                        return LRESULT(0);
+                    }
                     match id {
                         IDC_SAVE => {
                             if save_settings(hwnd) {
@@ -1085,7 +2392,6 @@ unsafe extern "system" fn settings_proc(
                         IDC_CANCEL => {
                             let _ = DestroyWindow(hwnd);
                         }
-                        IDC_MIC => update_audio_controls(hwnd),
                         IDC_EXCLUDE_ADD => pick_apps_into(hwnd, IDC_EXCLUDE),
                         IDC_EXCLUDE_REM => remove_listbox_selection(hwnd, IDC_EXCLUDE),
                         IDC_ALLOW_ADD => pick_apps_into(hwnd, IDC_ALLOW),
@@ -1117,14 +2423,9 @@ unsafe extern "system" fn settings_proc(
                         shared.settings_hwnd = HWND(std::ptr::null_mut());
                     }
                 }
-                let font = SETTINGS_FONT.swap(0, Ordering::Relaxed);
-                if font != 0 {
-                    let _ = DeleteObject(HGDIOBJ(font as *mut _));
-                }
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
     }
 }
-

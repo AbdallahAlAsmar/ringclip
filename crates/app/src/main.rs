@@ -260,7 +260,8 @@ fn run_tray() {
                     n.quit();
                 }
             }
-            MenuAction::OpenSettings => {}
+            // The clip menu is opened by the UI crate itself.
+            MenuAction::OpenMenu | MenuAction::OpenSettings => {}
         });
     }
     {
