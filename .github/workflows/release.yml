@@ -32,5 +32,7 @@ jobs:
         with:
           files: target/release/ringclip.exe
           generate_release_notes: true
-          append_body: |
+          # body is prepended to the generated notes. append_body is ignored on
+          # first release creation.
+          body: |
             **SHA-256 of `ringclip.exe`:** `${{ steps.hash.outputs.sha256 }}`
