@@ -184,9 +184,11 @@ fn default_endpoint(
 pub struct PcmChunk {
     /// Driver QPC position of the first frame, in performance-counter ticks.
     pub qpc_ticks: i64,
-    /// Number of interleaved frames in `data`.
+    /// Number of interleaved frames in `data` (or represented by silence when `silent` is true).
     pub frames: u32,
-    /// Interleaved PCM bytes (zeros for silent packets).
+    /// True when WASAPI marked this packet as `AUDCLNT_BUFFERFLAGS_SILENT` (data is empty).
+    pub silent: bool,
+    /// Interleaved PCM bytes (empty when `silent` is true).
     pub data: Vec<u8>,
 }
 
@@ -636,22 +638,30 @@ impl AudioCapture {
                     )
                     .map_err(|e| wasapi_err("IAudioCaptureClient::GetBuffer", e))?;
                 if frames > 0 {
-                    let out_len = self.format.bytes_for_frames(frames);
-                    let mut buf = vec![0u8; out_len];
-                    let silent = (flags as i32) & AUDCLNT_BUFFERFLAGS_SILENT.0 != 0;
-                    if !silent && !data.is_null() {
-                        // Interleaved frames start with channel 0; copying the
-                        // leading `out_channels` samples downmixes 5.1/7.1 to stereo.
+                    let silent = (flags as i32) & AUDCLNT_BUFFERFLAGS_SILENT.0 != 0 || data.is_null();
+                    let buf = if silent {
+                        Vec::new()
+                    } else {
                         let out_bpf = self.format.bytes_per_frame();
                         let src_stride = self.mix_channels as usize * self.format.bytes_per_sample();
-                        for f in 0..frames as usize {
-                            std::ptr::copy_nonoverlapping(
-                                data.add(f * src_stride),
-                                buf.as_mut_ptr().add(f * out_bpf),
-                                out_bpf,
-                            );
+                        let out_len = out_bpf * frames as usize;
+                        let mut buf = Vec::with_capacity(out_len);
+                        if src_stride == out_bpf {
+                            std::ptr::copy_nonoverlapping(data, buf.as_mut_ptr(), out_len);
+                        } else {
+                            // Interleaved frames start with channel 0; copying the
+                            // leading `out_channels` samples downmixes 5.1/7.1 to stereo.
+                            for f in 0..frames as usize {
+                                std::ptr::copy_nonoverlapping(
+                                    data.add(f * src_stride),
+                                    buf.as_mut_ptr().add(f * out_bpf),
+                                    out_bpf,
+                                );
+                            }
                         }
-                    }
+                        buf.set_len(out_len);
+                        buf
+                    };
                     // Per Microsoft docs, `IAudioCaptureClient::GetBuffer`'s
                     // `pu64QPCPosition` is already converted to 100 ns units,
                     // while `QpcClock::now()` returns raw counter ticks.
@@ -663,6 +673,7 @@ impl AudioCapture {
                     out.push(PcmChunk {
                         qpc_ticks,
                         frames,
+                        silent,
                         data: buf,
                     });
                 }

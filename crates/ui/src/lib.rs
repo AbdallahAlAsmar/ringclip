@@ -16,6 +16,7 @@ mod settings;
 use hotkey_hook::{HotkeyHook, WM_APP_HOOK_HOTKEY, key_event};
 use ringclip_core::{Config, hotkey::parse_hotkey, is_self_elevated};
 use std::sync::Once;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{COLOR_3DFACE, COLOR_WINDOW};
@@ -114,6 +115,10 @@ const WM_APP_ACTIVATE: u32 = 0x8000 + 4;
 const WM_APP_PROGRESS: u32 = 0x8000 + 6;
 const TRAY_CLASS: PCWSTR = w!("RingClipTrayWindow");
 const TRAY_UID: u32 = 1;
+const TIMER_TRAY_RETRY: usize = 1;
+const TRAY_RETRY_MS: u32 = 2000;
+/// Registered `TaskbarCreated` message sent when Explorer restarts.
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 const HOTKEY_ID: i32 = 0x5243;
 const HOTKEY_RECORD_ID: i32 = 0x5244;
 const HOTKEY_MENU_ID: i32 = 0x5245;
@@ -127,7 +132,7 @@ const MENU_ADMIN: usize = 1007;
 const MENU_RECORD: usize = 1008;
 const MENU_OVERLAY: usize = 1009;
 /// Hotkey that opens the in-game clip menu.
-const MENU_HOTKEY: &str = "Alt+Z";
+const MENU_HOTKEY_LABEL: &str = "Alt+Z";
 const HOTKEY_DEDUP: Duration = Duration::from_millis(250);
 
 struct Notice {
@@ -261,6 +266,9 @@ pub(crate) struct UiShared {
     pub(crate) last_record_fire: Option<Instant>,
     pub(crate) last_menu_fire: Option<Instant>,
     pub(crate) settings_hwnd: HWND,
+    pub(crate) icon: HICON,
+    pub(crate) last_tip: String,
+    pub(crate) tray_added: bool,
 }
 
 impl UiShared {
@@ -275,6 +283,10 @@ impl UiShared {
     /// `slot` is 0 for save clip, 1 for start/stop recording and 2 for the
     /// in-game clip menu.
     pub(crate) fn trigger_hotkey(&mut self, slot: usize, source: &'static str) {
+        // The clip menu's settings page is capturing a new hotkey.
+        if panel::is_capturing() {
+            return;
+        }
         let last = match slot {
             0 => &mut self.last_hotkey_fire,
             1 => &mut self.last_record_fire,
@@ -313,7 +325,7 @@ impl UiShared {
             let hk = parse_hotkey(&self.config.hotkey)
                 .ok_or_else(|| format!("invalid hotkey \"{}\"", self.config.hotkey))?;
             let rec = parse_hotkey(&self.config.record_hotkey);
-            let menu = parse_hotkey(MENU_HOTKEY);
+            let menu = parse_hotkey(&self.config.menu_hotkey);
             if let Some(hook) = &self.hotkey_hook {
                 hook.set_hotkeys(Some(hk), rec, menu);
             } else {
@@ -392,19 +404,15 @@ unsafe fn register_raw_keyboard(hwnd: HWND) {
 /// Reads one `WM_INPUT` message and matches it against the hotkeys.
 /// Returns `Some(1)` for save clip and `Some(2)` for start/stop recording.
 unsafe fn raw_input_slot(lparam: LPARAM) -> Option<u32> {
+    // The keyboard hook handles hotkey capture in the clip menu.
+    if panel::is_capturing() {
+        return None;
+    }
     let handle = HRAWINPUT(lparam.0 as *mut _);
     let header_size = std::mem::size_of::<RAWINPUTHEADER>() as u32;
-    let mut size = 0u32;
-    let queried = unsafe { GetRawInputData(handle, RID_INPUT, None, &mut size, header_size) };
-    if queried == u32::MAX || size == 0 || size > 4096 {
-        return None;
-    }
     // 8-byte aligned storage large enough for a keyboard RAWINPUT.
     let mut buf = [0u64; 64];
-    if size as usize > std::mem::size_of_val(&buf) {
-        return None;
-    }
-    let mut got = size;
+    let mut got = std::mem::size_of_val(&buf) as u32;
     let read = unsafe {
         GetRawInputData(
             handle,
@@ -555,6 +563,20 @@ impl TrayApp {
             )
             .map_err(|e| format!("CreateWindowExW(tray): {e}"))?;
 
+            let app_icon = icon::app_icon();
+            let icon = if app_icon.0.is_null() {
+                LoadIconW(None, IDI_APPLICATION).unwrap_or_default()
+            } else {
+                app_icon
+            };
+            let tip = "ringclip - ready";
+            let taskbar_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
+            TASKBAR_CREATED.store(taskbar_msg, Ordering::Relaxed);
+            if taskbar_msg != 0 {
+                // Allow TaskbarCreated through UIPI when running elevated.
+                let _ = ChangeWindowMessageFilterEx(hwnd, taskbar_msg, MSGFLT_ALLOW, None);
+            }
+
             let shared = Box::into_raw(Box::new(UiShared {
                 hwnd,
                 config,
@@ -567,18 +589,14 @@ impl TrayApp {
                 last_record_fire: None,
                 last_menu_fire: None,
                 settings_hwnd: HWND(std::ptr::null_mut()),
+                icon,
+                last_tip: tip.to_string(),
+                tray_added: false,
             }));
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, shared as isize);
             let shared_ref = &mut *shared;
 
-            let app_icon = icon::app_icon();
-            let icon = if app_icon.0.is_null() {
-                LoadIconW(None, IDI_APPLICATION).unwrap_or_default()
-            } else {
-                app_icon
-            };
-            let tip = "ringclip - ready";
-            add_tray_icon(hwnd, tip, icon);
+            ensure_tray_icon(shared_ref);
             register_raw_keyboard(hwnd);
 
             let app = Self {
@@ -693,7 +711,7 @@ fn zeroed_nid(hwnd: HWND) -> NOTIFYICONDATAW {
     nid
 }
 
-unsafe fn add_tray_icon(hwnd: HWND, tip: &str, icon: windows::Win32::UI::WindowsAndMessaging::HICON) {
+unsafe fn add_tray_icon(hwnd: HWND, tip: &str, icon: HICON) -> bool {
     unsafe {
         let mut nid = zeroed_nid(hwnd);
         nid.uFlags = NOTIFY_ICON_DATA_FLAGS(NIF_ICON.0 | NIF_MESSAGE.0 | NIF_TIP.0);
@@ -704,15 +722,36 @@ unsafe fn add_tray_icon(hwnd: HWND, tip: &str, icon: windows::Win32::UI::Windows
         if !ok {
             tracing::warn!("Shell_NotifyIconW(NIM_ADD) failed");
         }
+        ok
+    }
+}
+
+unsafe fn ensure_tray_icon(shared: &mut UiShared) {
+    unsafe {
+        if add_tray_icon(shared.hwnd, &shared.last_tip, shared.icon) {
+            shared.tray_added = true;
+            let _ = KillTimer(Some(shared.hwnd), TIMER_TRAY_RETRY);
+        } else {
+            shared.tray_added = false;
+            let _ = SetTimer(Some(shared.hwnd), TIMER_TRAY_RETRY, TRAY_RETRY_MS, None);
+        }
     }
 }
 
 unsafe fn update_tooltip(hwnd: HWND, tip: &str) {
     unsafe {
+        let Some(shared) = shared_from(hwnd) else {
+            return;
+        };
+        shared.last_tip.clear();
+        shared.last_tip.push_str(tip);
         let mut nid = zeroed_nid(hwnd);
         nid.uFlags = NOTIFY_ICON_DATA_FLAGS(NIF_TIP.0);
         copy_wide(&mut nid.szTip, tip);
-        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        if !Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool() {
+            // Explorer may have restarted or wasn't ready at launch; re-add.
+            ensure_tray_icon(shared);
+        }
     }
 }
 
@@ -784,7 +823,12 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         let _ = AppendMenuW(menu, MF_STRING, MENU_RECORD, pcwstr(&record_wide));
         let _ = AppendMenuW(menu, MF_STRING, MENU_FOLDER, w!("Open clips folder"));
         let _ = AppendMenuW(menu, MF_STRING, MENU_PLAY, w!("Play last clip"));
-        let _ = AppendMenuW(menu, MF_STRING, MENU_OVERLAY, w!("Clip menu\tAlt+Z"));
+        let menu_hotkey = shared_from(hwnd)
+            .map(|s| s.config.menu_hotkey.clone())
+            .filter(|k| !k.is_empty())
+            .unwrap_or_else(|| MENU_HOTKEY_LABEL.to_string());
+        let menu_text = wide(&format!("Clip menu\t{menu_hotkey}"));
+        let _ = AppendMenuW(menu, MF_STRING, MENU_OVERLAY, pcwstr(&menu_text));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, w!("Settings..."));
         let _ = AppendMenuW(menu, MF_STRING, MENU_UPDATE, w!("Check for updates..."));
@@ -926,7 +970,16 @@ unsafe extern "system" fn tray_proc(
                 }
                 LRESULT(0)
             }
+            WM_TIMER => {
+                if wparam.0 == TIMER_TRAY_RETRY {
+                    if let Some(shared) = shared_from(hwnd) {
+                        ensure_tray_icon(shared);
+                    }
+                }
+                LRESULT(0)
+            }
             WM_CLOSE => {
+                let _ = KillTimer(Some(hwnd), TIMER_TRAY_RETRY);
                 let _ = DestroyWindow(hwnd);
                 LRESULT(0)
             }
@@ -934,7 +987,17 @@ unsafe extern "system" fn tray_proc(
                 PostQuitMessage(0);
                 LRESULT(0)
             }
-            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            _ => {
+                let taskbar_msg = TASKBAR_CREATED.load(Ordering::Relaxed);
+                if taskbar_msg != 0 && msg == taskbar_msg {
+                    if let Some(shared) = shared_from(hwnd) {
+                        tracing::info!("TaskbarCreated received; restoring tray icon");
+                        ensure_tray_icon(shared);
+                    }
+                    return LRESULT(0);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
         }
     }
 }

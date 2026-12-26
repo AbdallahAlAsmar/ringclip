@@ -235,9 +235,6 @@ struct PreparedTrack {
     stts: Vec<(u32, u32)>,
     /// 1-based sync sample numbers (video only).
     sync_samples: Vec<u32>,
-    /// Relative byte offset of each chunk (one sample per chunk) inside the
-    /// mdat payload.
-    rel_offsets: Vec<u64>,
     total_bytes: u64,
     /// Track duration in track timescale units.
     duration: u64,
@@ -320,8 +317,9 @@ impl Plan {
         let mut pps: Option<Vec<u8>> = None;
         let mut vps: Option<Vec<u8>> = None;
         let mut sizes = Vec::with_capacity(video.samples.len());
-        let mut keyflags = Vec::with_capacity(video.samples.len());
-        let mut ticks = Vec::with_capacity(video.samples.len());
+        let mut sync_samples = Vec::new();
+        let mut stts = Vec::new();
+        let mut total_bytes = 0u64;
 
         let t0 = video.samples[0].pts_100ns;
         let mut prev_tick: Option<u64> = None;
@@ -381,6 +379,12 @@ impl Plan {
             if sample.keyframe {
                 is_key = true;
             }
+            if idx == 0 && !is_key {
+                return Err(invalid("clip must start with a video key frame"));
+            }
+            if is_key {
+                sync_samples.push((idx + 1) as u32);
+            }
             let tick = round_div(
                 (sample.pts_100ns - t0) as i128 * video_ts as i128,
                 (UNITS_PER_SEC as i128) * (video.fps_den as i128),
@@ -395,14 +399,12 @@ impl Plan {
                         "video timestamps must increase (sample {idx}: tick {tick} <= {p}); B-frames must be disabled"
                     )));
                 }
+                let d = (tick - p).min(u32::MAX as u64) as u32;
+                push_stts(&mut stts, d.max(1));
             }
             prev_tick = Some(tick);
-            ticks.push(tick);
             sizes.push(size);
-            keyflags.push(is_key);
-        }
-        if !keyflags[0] {
-            return Err(invalid("clip must start with a video key frame"));
+            total_bytes += size as u64;
         }
         let sps = sps.ok_or_else(|| invalid("video stream has no SPS"))?;
         let pps = pps.ok_or_else(|| invalid("video stream has no PPS"))?;
@@ -412,34 +414,16 @@ impl Plan {
             build_avcc(&sps, &pps)?
         };
 
-        let mut rel_offsets = Vec::with_capacity(video.samples.len());
-        let mut rel = 0u64;
-        for &s in &sizes {
-            rel_offsets.push(rel);
-            rel += s as u64;
-        }
-        let total_bytes = rel;
-
-        // Deltas: tick[i+1] - tick[i]; last sample uses the nominal frame duration.
-        let mut stts = Vec::new();
-        for i in 0..ticks.len().saturating_sub(1) {
-            let d = (ticks[i + 1] - ticks[i]).min(u32::MAX as u64) as u32;
-            push_stts(&mut stts, d.max(1));
-        }
+        // Last sample uses the nominal frame duration.
         push_stts(&mut stts, frame_ticks_u32.max(1));
-        let video_duration_ticks = ticks.last().copied().unwrap_or(0) + frame_ticks.max(1);
+        let last_tick = prev_tick.unwrap_or(0);
+        let video_duration_ticks = last_tick + frame_ticks.max(1);
         let movie_duration = (video_duration_ticks * MOVIE_TIMESCALE as u64)
             .div_ceil(video_ts)
             .min(u32::MAX as u64) as u32;
-        let sync_samples = keyflags
-            .iter()
-            .enumerate()
-            .filter(|(_, k)| **k)
-            .map(|(i, _)| (i + 1) as u32)
-            .collect();
 
         let video_duration_100ns = round_div(
-            (ticks.last().copied().unwrap_or(0) + frame_ticks) as i128 * UNITS_PER_SEC as i128,
+            (last_tick + frame_ticks) as i128 * UNITS_PER_SEC as i128,
             video_ts as i128,
         ) as i64;
         let video_sample_count = video.samples.len();
@@ -457,7 +441,6 @@ impl Plan {
             sizes,
             stts,
             sync_samples,
-            rel_offsets,
             total_bytes,
             duration: video_duration_ticks,
             movie_duration,
@@ -482,12 +465,13 @@ impl Plan {
                 )));
             }
             let rate = atrack.sample_rate as u64;
-            struct AudioSample {
-                index: usize,
-                size: u32,
-                tick: u64,
-            }
-            let mut prepared: Vec<AudioSample> = Vec::with_capacity(atrack.samples.len());
+            let mut sample_indices: Vec<usize> = Vec::with_capacity(atrack.samples.len());
+            let mut sizes: Vec<u32> = Vec::with_capacity(atrack.samples.len());
+            let mut stts: Vec<(u32, u32)> = Vec::new();
+            let mut total_bytes = 0u64;
+            let mut first_tick: Option<u64> = None;
+            let mut prev_tick: Option<u64> = None;
+            let mut last_delta: u32 = AAC_FRAME_SAMPLES as u32;
             // Audio is aligned to the video timeline: the clip origin is the
             // first video frame, not the first audio frame. Samples that end
             // before the clip start are dropped; a later audio start is kept
@@ -512,8 +496,8 @@ impl Plan {
                 }
                 let tick = tick as u64;
                 // Skip zero-duration / out-of-order frames instead of failing the clip.
-                if let Some(prev) = prepared.last() {
-                    if tick <= prev.tick {
+                if let Some(prev) = prev_tick {
+                    if tick <= prev {
                         tracing::warn!(
                             track = ai,
                             sample = idx,
@@ -521,39 +505,24 @@ impl Plan {
                         );
                         continue;
                     }
+                    let d = ((tick - prev).min(u32::MAX as u64) as u32).max(1);
+                    push_stts(&mut stts, d);
+                    last_delta = d;
+                } else {
+                    first_tick = Some(tick);
                 }
-                prepared.push(AudioSample {
-                    index: idx,
-                    size,
-                    tick,
-                });
+                prev_tick = Some(tick);
+                sample_indices.push(idx);
+                sizes.push(size);
+                total_bytes += size as u64;
             }
-            if prepared.is_empty() {
+            if sample_indices.is_empty() {
                 continue;
             }
-            let mut sizes = Vec::with_capacity(prepared.len());
-            let mut rel_offsets = Vec::with_capacity(prepared.len());
-            let mut rel = 0u64;
-            for p in &prepared {
-                sizes.push(p.size);
-                rel_offsets.push(rel);
-                rel += p.size as u64;
-            }
-            let total_bytes = rel;
-            // Deltas from the following tick; the last uses the previous delta or 1024.
-            let mut deltas: Vec<u32> = Vec::with_capacity(prepared.len());
-            for i in 0..prepared.len().saturating_sub(1) {
-                let d = (prepared[i + 1].tick - prepared[i].tick).min(u32::MAX as u64) as u32;
-                deltas.push(d.max(1));
-            }
-            let last_delta = deltas.last().copied().unwrap_or(AAC_FRAME_SAMPLES as u32);
-            deltas.push(last_delta);
-            let mut stts = Vec::new();
-            for d in &deltas {
-                push_stts(&mut stts, *d);
-            }
-            let first_tick = prepared[0].tick;
-            let last_tick = prepared.last().map(|p| p.tick).unwrap_or(first_tick);
+            // Last sample uses the previous delta or 1024.
+            push_stts(&mut stts, last_delta);
+            let first_tick = first_tick.unwrap_or(0);
+            let last_tick = prev_tick.unwrap_or(first_tick);
             let duration = last_tick - first_tick + last_delta as u64;
             let media_movie_dur = (duration * MOVIE_TIMESCALE as u64)
                 .div_ceil(rate)
@@ -574,7 +543,7 @@ impl Plan {
                 .checked_div(duration)
                 .unwrap_or(0)
                 .min(u32::MAX as u64) as u32;
-            audio_sample_count += prepared.len();
+            audio_sample_count += sample_indices.len();
             tracks.push(PreparedTrack {
                 kind: PreparedKind::Audio {
                     channels: atrack.channels,
@@ -586,14 +555,13 @@ impl Plan {
                         .map(|s| s.trim().replace('\0', ""))
                         .filter(|s| !s.is_empty()),
                     source_index: ai,
-                    sample_indices: prepared.into_iter().map(|p| p.index).collect(),
+                    sample_indices,
                 },
                 track_id: (tracks.len() + 1) as u32,
                 timescale: atrack.sample_rate,
                 sizes,
                 stts,
                 sync_samples: Vec::new(),
-                rel_offsets,
                 total_bytes,
                 duration,
                 movie_duration: movie_dur,
@@ -805,11 +773,12 @@ impl Plan {
         b.extend_from_slice(&full_atom(b"stsz", 0, 0, &stsz_body));
 
         // stco
-        let mut stco_body = Vec::with_capacity(4 + track.rel_offsets.len() * 4);
-        stco_body.extend_from_slice(&(track.rel_offsets.len() as u32).to_be_bytes());
-        for &rel in &track.rel_offsets {
-            let off = payload_base + rel;
+        let mut stco_body = Vec::with_capacity(4 + track.sizes.len() * 4);
+        stco_body.extend_from_slice(&(track.sizes.len() as u32).to_be_bytes());
+        let mut off = payload_base;
+        for &s in &track.sizes {
             stco_body.extend_from_slice(&(off as u32).to_be_bytes());
+            off += s as u64;
         }
         b.extend_from_slice(&full_atom(b"stco", 0, 0, &stco_body));
         b

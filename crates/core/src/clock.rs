@@ -59,6 +59,9 @@ impl QpcClock {
 
     /// Converts a counter value to 100 ns units (rounded to nearest).
     pub fn ticks_to_100ns(&self, ticks: i64) -> i64 {
+        if self.freq == UNITS_PER_SEC {
+            return ticks;
+        }
         let f = self.freq as i128;
         let v = (ticks as i128) * (UNITS_PER_SEC as i128);
         let q = if v >= 0 { (v + f / 2) / f } else { (v - f / 2) / f };
@@ -72,6 +75,9 @@ impl QpcClock {
 
     /// Converts a 100 ns duration into counter ticks.
     pub fn ticks_for_100ns(&self, duration_100ns: i64) -> i64 {
+        if self.freq == UNITS_PER_SEC {
+            return duration_100ns;
+        }
         let f = self.freq as i128;
         ((duration_100ns as i128 * f + (UNITS_PER_SEC as i128 / 2)) / (UNITS_PER_SEC as i128)) as i64
     }

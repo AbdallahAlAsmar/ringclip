@@ -77,15 +77,16 @@ impl CursorComposer {
 
             // Premultiplied alpha: the cursor bitmap already has premultiplied
             // color, so source is added as-is over the inverse-alpha desktop.
-            let mut rt = D3D11_RENDER_TARGET_BLEND_DESC::default();
-            rt.BlendEnable = true.into();
-            rt.SrcBlend = D3D11_BLEND_ONE;
-            rt.DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
-            rt.BlendOp = D3D11_BLEND_OP_ADD;
-            rt.SrcBlendAlpha = D3D11_BLEND_ONE;
-            rt.DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
-            rt.BlendOpAlpha = D3D11_BLEND_OP_ADD;
-            rt.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
+            let rt = D3D11_RENDER_TARGET_BLEND_DESC {
+                BlendEnable: true.into(),
+                SrcBlend: D3D11_BLEND_ONE,
+                DestBlend: D3D11_BLEND_INV_SRC_ALPHA,
+                BlendOp: D3D11_BLEND_OP_ADD,
+                SrcBlendAlpha: D3D11_BLEND_ONE,
+                DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA,
+                BlendOpAlpha: D3D11_BLEND_OP_ADD,
+                RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+            };
             let mut blend_desc = D3D11_BLEND_DESC::default();
             blend_desc.RenderTarget[0] = rt;
             let mut blend: Option<ID3D11BlendState> = None;

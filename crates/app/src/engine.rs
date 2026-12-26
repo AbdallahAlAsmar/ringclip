@@ -368,6 +368,12 @@ impl CaptureSession {
             memory_cap_mb = cfg.memory_cap_mb,
             "capture session started"
         );
+        let timer = PrecisionTimer::new();
+        let _high_res_timer = if timer.is_none() {
+            HighResTimerGuard::acquire()
+        } else {
+            None
+        };
         Ok(Self {
             capture,
             encoder,
@@ -385,8 +391,8 @@ impl CaptureSession {
             pts_offset_100ns: 0,
             gop_frames,
             video,
-            timer: PrecisionTimer::new(),
-            _high_res_timer: HighResTimerGuard::acquire(),
+            timer,
+            _high_res_timer,
             last_nv12: None,
         })
     }
@@ -770,6 +776,7 @@ fn spawn_audio_thread(
                 "audio capture started"
             );
             let mut chunks: Vec<PcmChunk> = Vec::new();
+            let mut silence_buf: Vec<u8> = Vec::new();
             while !stop.load(Ordering::Relaxed) {
                 chunks.clear();
                 match capture.drain(&mut chunks) {
@@ -778,7 +785,16 @@ fn spawn_audio_thread(
                             // WASAPI QPC position of the packet start, relative
                             // to the session epoch shared with video frame 0.
                             let pts = clock.delta_100ns(epoch_qpc, chunk.qpc_ticks).max(0);
-                            match encoder.encode(&chunk.data, chunk.frames, pts) {
+                            let payload = if chunk.silent {
+                                let need = format.bytes_for_frames(chunk.frames);
+                                if silence_buf.len() < need {
+                                    silence_buf.resize(need, 0);
+                                }
+                                &silence_buf[..need]
+                            } else {
+                                &chunk.data
+                            };
+                            match encoder.encode(payload, chunk.frames, pts) {
                                 Ok(samples) => {
                                     if !samples.is_empty() {
                                         if let Ok(mut r) = ring.lock() {
@@ -881,8 +897,12 @@ fn spawn_mix_input_thread(
                         if !chunks.is_empty() {
                             converted.clear();
                             for chunk in chunks.drain(..) {
-                                let pts = clock.delta_100ns(epoch_qpc, chunk.qpc_ticks).max(0);
                                 frames_in += chunk.frames as u64;
+                                if chunk.silent {
+                                    // The mixer zero-fills silent gaps automatically.
+                                    continue;
+                                }
+                                let pts = clock.delta_100ns(epoch_qpc, chunk.qpc_ticks).max(0);
                                 let frames = ringclip_audio::to_stereo_f32_48k(
                                     format,
                                     &chunk.data,
@@ -1275,6 +1295,8 @@ struct Engine {
     last_interrupt_notice: Option<Instant>,
     /// True while a manual screen recording is running.
     manual_recording: bool,
+    /// True once `EngineCommand::Shutdown` has been received.
+    shutting_down: bool,
 }
 
 fn engine_main(
@@ -1295,6 +1317,7 @@ fn engine_main(
         last_elevated_notice: None,
         last_interrupt_notice: None,
         manual_recording: false,
+        shutting_down: false,
     };
     engine.run();
     tracing::info!("engine stopped");
@@ -1345,10 +1368,16 @@ impl Engine {
         // Desktop capture mode: the replay buffer starts right away.
         if self.config.capture_desktop {
             self.drive_session();
+            if self.shutting_down {
+                return;
+            }
         }
         while let Ok(cmd) = self.rx.recv() {
             match cmd {
-                EngineCommand::Shutdown => break,
+                EngineCommand::Shutdown => {
+                    self.shutting_down = true;
+                    break;
+                }
                 EngineCommand::Flush => self.notifier.notify(
                     NoticeKind::Info,
                     "ringclip",
@@ -1396,6 +1425,9 @@ impl Engine {
                         self.current_game = None;
                     }
                 },
+            }
+            if self.shutting_down {
+                break;
             }
         }
     }
@@ -1514,6 +1546,7 @@ impl Engine {
                 loop {
                     match self.rx.try_recv() {
                         Ok(EngineCommand::Shutdown) => {
+                            self.shutting_down = true;
                             drop(session);
                             self.notifier.set_status("ringclip - ready");
                             return SessionEnd::Stopped;
@@ -1614,6 +1647,7 @@ impl Engine {
                         },
                         Err(TryRecvError::Empty) => break,
                         Err(TryRecvError::Disconnected) => {
+                            self.shutting_down = true;
                             drop(session);
                             return SessionEnd::Stopped;
                         }
@@ -1690,6 +1724,7 @@ impl Engine {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
 
@@ -1735,8 +1770,10 @@ fn process_stats() -> (f64, f64) {
             let to_u64 = |ft: &FILETIME| ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64;
             cpu_seconds = (to_u64(&kernel) + to_u64(&user)) as f64 / 1e7;
         }
-        let mut counters = PROCESS_MEMORY_COUNTERS::default();
-        counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        let mut counters = PROCESS_MEMORY_COUNTERS {
+            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            ..Default::default()
+        };
         let _ = K32GetProcessMemoryInfo(proc, &mut counters, counters.cb);
         let peak_mb = counters.PeakWorkingSetSize as f64 / 1_048_576.0;
         (cpu_seconds, peak_mb)

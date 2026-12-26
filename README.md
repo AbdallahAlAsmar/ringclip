@@ -65,7 +65,10 @@ If your antivirus flags the file:
 
 - Press **Alt+X** to save the last part of the replay buffer as `ringclip_<app>_<date>_<time>.mp4`.
 - Left-click the tray icon to open settings. Right-click to open the tray menu: **Save clip now**, **Open clips folder**, **Play last clip**, **Settings...**, **Check for updates...**, **Exit**.
-- In settings you can change the hotkey, replay buffer length, output folder, microphone, audio mode, app lists, desktop capture and start with Windows.
+- Press **Alt+Z** (or your own clip menu hotkey) to open the clip menu over a game. The menu lists every clip in pages (**Prev** / **Next**) and has **Save clip**, **Record**, **Folder** and **Settings** buttons.
+- Click a clip row to play it inside the menu. The controls sit on the video, like a video site player: seek bar (click or drag), **Pause/Play**, **Prev**, **Next**, **Mute**, **Vol -**, **Vol +**, **Open**, **Folder**, **Full** (fills the monitor) and **Back**. A click on the video pauses or resumes. The controls hide after a few seconds without mouse movement while a clip plays, and return when you move the mouse.
+- **Settings** in the clip menu opens a settings page inside the menu: the three hotkeys (click a box, then press the keys), replay buffer length, desktop capture and microphone. **Save changes** applies at once. **More…** opens the full settings window for audio and game lists.
+- In settings you can change the save clip hotkey, the record hotkey, the clip menu hotkey, replay buffer length, output folder, microphone, audio mode, app lists, desktop capture and start with Windows.
 - The **Add app...** buttons show a list of open apps. You pick apps from the list, so no typing of `.exe` names is needed.
 
 ### Capture modes
@@ -89,6 +92,7 @@ Settings are saved in `%APPDATA%\ringclip\config.json`. Logs are in `%LOCALAPPDA
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `hotkey` | `Alt+X` | Global hotkey that saves a clip. |
+| `menu_hotkey` | `Alt+Z` | Global hotkey that opens the clip menu. |
 | `buffer_secs` | `60` | Replay buffer length: 30, 60, 90, 120, 180 or 300. |
 | `output_dir` | Videos folder | Folder for saved clips. |
 | `codec` | `h264` | `h264` or `hevc`. |

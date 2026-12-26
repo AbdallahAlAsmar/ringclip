@@ -121,7 +121,7 @@ fn set_hotkeys(clip: Option<Hotkey>, record: Option<Hotkey>, menu: Option<Hotkey
 /// recording hotkey and `Some(3)` for the clip menu hotkey on a fresh key
 /// press. Key releases clear the pressed latch so the next press fires again.
 pub(crate) unsafe fn key_event(vk: u32, down: bool, alt_flag: bool) -> Option<u32> {
-    let modifiers = unsafe { current_modifiers(alt_flag) };
+    let mut modifiers: Option<u32> = None;
     let mut fired = None;
     for slot in 0..HOTKEY_SLOTS {
         let packed = ACTIVE_HOTKEYS[slot].load(Ordering::Relaxed);
@@ -136,8 +136,9 @@ pub(crate) unsafe fn key_event(vk: u32, down: bool, alt_flag: bool) -> Option<u3
             KEY_DOWN[slot].store(false, Ordering::Relaxed);
             continue;
         }
+        let mods = *modifiers.get_or_insert_with(|| unsafe { current_modifiers(alt_flag) });
         let target_mods = (packed >> 32) as u32;
-        if modifiers == target_mods {
+        if mods == target_mods {
             if !KEY_DOWN[slot].swap(true, Ordering::Relaxed) {
                 fired = Some(slot as u32 + 1);
             }
@@ -188,7 +189,7 @@ fn hook_thread() {
     HOOK_THREAD_ID.store(0, Ordering::SeqCst);
 }
 
-unsafe fn current_modifiers(alt_flag: bool) -> u32 {
+pub(crate) unsafe fn current_modifiers(alt_flag: bool) -> u32 {
     unsafe {
         let mut mods = 0u32;
         if alt_flag || GetAsyncKeyState(VK_MENU.0 as i32) < 0 {
@@ -215,11 +216,19 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
             let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
             let up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
             if down || up {
+                let alt_flag = kb.flags.0 & LLKHF_ALTDOWN.0 != 0;
+                // While the clip menu waits for a new hotkey, the menu takes
+                // the key and no global hotkey fires.
+                if crate::panel::is_capturing() {
+                    if down && crate::panel::capture_key(kb.vkCode, alt_flag) {
+                        return LRESULT(1);
+                    }
+                    return CallNextHookEx(None, code, wparam, lparam);
+                }
                 // Esc closes the non-activating clip menu (it never has focus).
                 if down && kb.vkCode == 0x1B && crate::panel::is_open() {
                     crate::panel::request_close();
                 }
-                let alt_flag = kb.flags.0 & LLKHF_ALTDOWN.0 != 0;
                 if let Some(slot) = key_event(kb.vkCode, down, alt_flag) {
                     post_match(slot);
                 }

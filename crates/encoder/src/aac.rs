@@ -45,6 +45,8 @@ pub struct AacEncoder {
     out_alignment: u32,
     /// Reused caller-allocated output sample when `!provides_samples`.
     reusable_out_sample: Option<IMFSample>,
+    /// Reused input `(sample, buffer, capacity)` to avoid per-packet MF allocations.
+    reusable_in: Option<(IMFSample, IMFMediaBuffer, u32)>,
     base_pts: i64,
     next_input_pts: Option<i64>,
     /// Total forward jump of the output PTS grid caused by capture gaps.
@@ -265,6 +267,7 @@ impl AacEncoder {
                 out_size,
                 out_alignment: info.cbAlignment,
                 reusable_out_sample: None,
+                reusable_in: None,
                 base_pts: 0,
                 next_input_pts: None,
                 pts_shift: 0,
@@ -341,42 +344,47 @@ impl AacEncoder {
         pts_100ns: i64,
         outputs: &mut Vec<EncodedSample>,
     ) -> Result<(), EncodeError> {
-        // The MFT may take integer PCM while WASAPI delivered float32 (or the
-        // other way round); convert the block on the CPU before feeding it.
-        let converted;
-        let payload: &[u8] = if self.input_kind == self.format.kind {
-            pcm
-        } else {
-            converted = convert_pcm(pcm, self.format.kind, self.input_kind);
-            &converted
+        // Compute required output byte length without allocating an intermediate Vec.
+        let out_len = match (self.format.kind, self.input_kind) {
+            (PcmKind::F32, PcmKind::I16) => (pcm.len() / 4) * 2,
+            (PcmKind::I16, PcmKind::F32) => (pcm.len() / 2) * 4,
+            _ => pcm.len(),
         };
         unsafe {
-            let buffer = MFCreateMemoryBuffer(payload.len().max(1) as u32)
-                .map_err(|e| audio_err("MFCreateMemoryBuffer(aac)", e))?;
+            let need_cap = out_len.max(1) as u32;
+            let (sample, buffer) = match self.reusable_in.take() {
+                Some((s, b, cap)) if cap >= need_cap => (s, b),
+                _ => {
+                    let cap = need_cap.max(8192);
+                    let b = MFCreateMemoryBuffer(cap)
+                        .map_err(|e| audio_err("MFCreateMemoryBuffer(aac)", e))?;
+                    let s = MFCreateSample().map_err(|e| audio_err("MFCreateSample(aac)", e))?;
+                    s.AddBuffer(&b).map_err(|e| audio_err("AddBuffer(aac)", e))?;
+                    (s, b)
+                }
+            };
             let mut ptr: *mut u8 = std::ptr::null_mut();
             buffer
                 .Lock(&mut ptr, None, None)
                 .map_err(|e| audio_err("Lock(aac in)", e))?;
-            if !payload.is_empty() && !ptr.is_null() {
-                std::ptr::copy_nonoverlapping(payload.as_ptr(), ptr, payload.len());
+            if out_len > 0 && !ptr.is_null() {
+                let dst = std::slice::from_raw_parts_mut(ptr, out_len);
+                write_pcm_converted(pcm, self.format.kind, self.input_kind, dst);
             }
             buffer.Unlock().map_err(|e| audio_err("Unlock(aac in)", e))?;
             buffer
-                .SetCurrentLength(payload.len() as u32)
+                .SetCurrentLength(out_len as u32)
                 .map_err(|e| audio_err("SetCurrentLength(aac in)", e))?;
-            let sample = MFCreateSample().map_err(|e| audio_err("MFCreateSample(aac)", e))?;
-            sample
-                .AddBuffer(&buffer)
-                .map_err(|e| audio_err("AddBuffer(aac)", e))?;
             sample
                 .SetSampleTime(pts_100ns)
                 .map_err(|e| audio_err("SetSampleTime(aac)", e))?;
             sample
                 .SetSampleDuration(self.format.frames_to_100ns(frames as u64).max(1))
                 .map_err(|e| audio_err("SetSampleDuration(aac)", e))?;
-            self.transform
-                .ProcessInput(0, &sample, 0)
-                .map_err(|e| audio_err("AAC ProcessInput", e))?;
+            let res = self.transform.ProcessInput(0, &sample, 0);
+            let cap = buffer.GetMaxLength().unwrap_or(need_cap);
+            self.reusable_in = Some((sample, buffer, cap));
+            res.map_err(|e| audio_err("AAC ProcessInput", e))?;
         }
         self.frames_fed += frames as u64;
         self.drain(outputs)
@@ -458,27 +466,25 @@ impl AacEncoder {
     }
 }
 
-/// Converts interleaved PCM between float32 and signed 16-bit.
-fn convert_pcm(pcm: &[u8], from: PcmKind, to: PcmKind) -> Vec<u8> {
+/// Writes interleaved PCM directly into `dst`, converting between float32 and
+/// signed 16-bit when `from != to`.
+fn write_pcm_converted(pcm: &[u8], from: PcmKind, to: PcmKind, dst: &mut [u8]) {
     match (from, to) {
         (PcmKind::F32, PcmKind::I16) => {
-            let mut out = Vec::with_capacity(pcm.len() / 2);
-            for chunk in pcm.chunks_exact(4) {
+            for (chunk, out) in pcm.chunks_exact(4).zip(dst.chunks_exact_mut(2)) {
                 let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                 let s = (v.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-                out.extend_from_slice(&s.to_le_bytes());
+                out.copy_from_slice(&s.to_le_bytes());
             }
-            out
         }
         (PcmKind::I16, PcmKind::F32) => {
-            let mut out = Vec::with_capacity(pcm.len() * 2);
-            for chunk in pcm.chunks_exact(2) {
-                let s = i16::from_le_bytes([chunk[0], chunk[1]]) as f32 / 32768.0;
-                out.extend_from_slice(&s.to_le_bytes());
+            const INV_I16: f32 = 1.0 / 32768.0;
+            for (chunk, out) in pcm.chunks_exact(2).zip(dst.chunks_exact_mut(4)) {
+                let s = i16::from_le_bytes([chunk[0], chunk[1]]) as f32 * INV_I16;
+                out.copy_from_slice(&s.to_le_bytes());
             }
-            out
         }
-        _ => pcm.to_vec(),
+        _ => dst.copy_from_slice(&pcm[..dst.len()]),
     }
 }
 

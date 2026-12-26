@@ -78,7 +78,7 @@ impl CrossAdapterBridge {
             let handle = resource
                 .CreateSharedHandle(
                     None,
-                    (DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE).0 as u32,
+                    (DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE).0,
                     PCWSTR::null(),
                 )
                 .map_err(|e| b_err("CreateSharedHandle(shared frame)", e))?;

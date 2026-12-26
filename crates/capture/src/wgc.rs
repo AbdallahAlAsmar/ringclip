@@ -34,7 +34,6 @@ pub(crate) struct WgcBackend {
     frame_pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     _item: GraphicsCaptureItem,
-    monitor: HMONITOR,
 }
 
 impl WgcBackend {
@@ -109,7 +108,6 @@ impl WgcBackend {
                 frame_pool,
                 session,
                 _item: item,
-                monitor,
             },
             output_name,
             width,
@@ -125,8 +123,9 @@ impl WgcBackend {
         surface_width: &mut u32,
         surface_height: &mut u32,
     ) -> Result<Grab, CaptureError> {
-        let mut got_new = false;
-        // Drain any queued frames so we always encode the newest picture.
+        // Drain any queued frames first and keep only the newest one so we
+        // never run Surface()/GetInterface()/CopyResource() on discarded frames.
+        let mut latest = None;
         loop {
             let frame = match self.frame_pool.TryGetNextFrame() {
                 Ok(f) => f,
@@ -136,49 +135,56 @@ impl WgcBackend {
                     break;
                 }
             };
-            let copy_res = (|| -> Result<(), CaptureError> {
-                let surface = frame.Surface().map_err(|e| {
-                    CaptureError::Graphics(format!("WGC frame.Surface: {}", hr_text(&e)))
-                })?;
-                let access: IDirect3DDxgiInterfaceAccess = surface.cast().map_err(|e| {
-                    CaptureError::Graphics(format!("WGC IDirect3DDxgiInterfaceAccess: {}", hr_text(&e)))
-                })?;
-                let src: ID3D11Texture2D = unsafe { access.GetInterface() }.map_err(|e| {
-                    CaptureError::Graphics(format!("WGC GetInterface<ID3D11Texture2D>: {}", hr_text(&e)))
-                })?;
-                let mut desc = D3D11_TEXTURE2D_DESC::default();
-                unsafe {
-                    src.GetDesc(&mut desc);
-                }
-                if desc.Width == 0 || desc.Height == 0 {
-                    return Ok(());
-                }
-                if desc.Width != *surface_width || desc.Height != *surface_height || frame_tex.is_none()
-                {
-                    *frame_tex = Some(make_frame_texture(device, desc.Width, desc.Height)?);
-                    *surface_width = desc.Width;
-                    *surface_height = desc.Height;
-                    let _ = self.frame_pool.Recreate(
-                        &self.winrt_device,
-                        DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                        2,
-                        SizeInt32 {
-                            Width: desc.Width as i32,
-                            Height: desc.Height as i32,
-                        },
-                    );
-                }
-                if let Some(dst) = frame_tex.as_ref() {
-                    unsafe {
-                        context.CopyResource(dst, &src);
-                    }
-                    got_new = true;
-                }
-                Ok(())
-            })();
-            let _ = frame.Close();
-            copy_res?;
+            if let Some(prev) = latest.replace(frame) {
+                let _ = prev.Close();
+            }
         }
+        let Some(frame) = latest else {
+            return Ok(Grab::NoChange);
+        };
+        let mut got_new = false;
+        let copy_res = (|| -> Result<(), CaptureError> {
+            let surface = frame.Surface().map_err(|e| {
+                CaptureError::Graphics(format!("WGC frame.Surface: {}", hr_text(&e)))
+            })?;
+            let access: IDirect3DDxgiInterfaceAccess = surface.cast().map_err(|e| {
+                CaptureError::Graphics(format!("WGC IDirect3DDxgiInterfaceAccess: {}", hr_text(&e)))
+            })?;
+            let src: ID3D11Texture2D = unsafe { access.GetInterface() }.map_err(|e| {
+                CaptureError::Graphics(format!("WGC GetInterface<ID3D11Texture2D>: {}", hr_text(&e)))
+            })?;
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe {
+                src.GetDesc(&mut desc);
+            }
+            if desc.Width == 0 || desc.Height == 0 {
+                return Ok(());
+            }
+            if desc.Width != *surface_width || desc.Height != *surface_height || frame_tex.is_none()
+            {
+                *frame_tex = Some(make_frame_texture(device, desc.Width, desc.Height, false)?);
+                *surface_width = desc.Width;
+                *surface_height = desc.Height;
+                let _ = self.frame_pool.Recreate(
+                    &self.winrt_device,
+                    DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                    2,
+                    SizeInt32 {
+                        Width: desc.Width as i32,
+                        Height: desc.Height as i32,
+                    },
+                );
+            }
+            if let Some(dst) = frame_tex.as_ref() {
+                unsafe {
+                    context.CopyResource(dst, &src);
+                }
+                got_new = true;
+            }
+            Ok(())
+        })();
+        let _ = frame.Close();
+        copy_res?;
         Ok(if got_new { Grab::NewFrame } else { Grab::NoChange })
     }
 
@@ -192,7 +198,6 @@ impl WgcBackend {
                 Height: height.max(1) as i32,
             },
         );
-        let _ = self.monitor;
         Ok(())
     }
 }

@@ -74,7 +74,6 @@ pub enum Grab {
 }
 
 struct OutputChoice {
-    adapter: IDXGIAdapter1,
     adapter_name: String,
     adapter_luid: u64,
     output: IDXGIOutput1,
@@ -112,6 +111,7 @@ pub struct DesktopCapture {
     pointer_visible: bool,
     pointer_x: i32,
     pointer_y: i32,
+    pointer_shape_buf: Vec<u8>,
     received_frames: u64,
     recoveries: u32,
     /// Consecutive `ACCESS_LOST` results since the last new frame.
@@ -197,7 +197,6 @@ impl DesktopCapture {
                         }
                     };
                     let choice = OutputChoice {
-                        adapter: adapter.clone(),
                         adapter_name: adapter_name.clone(),
                         adapter_luid: luid,
                         output: output1,
@@ -263,7 +262,7 @@ impl DesktopCapture {
                     };
                     match wgc::WgcBackend::open_primary(&device) {
                         Ok((backend, output_name, width, height)) => {
-                            let frame = match make_frame_texture(&device, width, height) {
+                            let frame = match make_frame_texture(&device, width, height, false) {
                                 Ok(t) => t,
                                 Err(e) => {
                                     wgc_attempts.push(format!("{}: {e}", hw.name));
@@ -293,6 +292,7 @@ impl DesktopCapture {
                                 pointer_visible: false,
                                 pointer_x: 0,
                                 pointer_y: 0,
+                                pointer_shape_buf: Vec::new(),
                                 received_frames: 0,
                                 recoveries: 0,
                                 access_lost_streak: 0,
@@ -330,8 +330,7 @@ impl DesktopCapture {
             return Err(CaptureError::Unavailable("desktop output has zero size".into()));
         }
         let rotation_degrees = rotation_degrees(desc.Rotation);
-        let frame = make_frame_texture(&device, width, height)?;
-        let _ = choice.adapter;
+        let frame = make_frame_texture(&device, width, height, true)?;
         // Build the duplication now.
         let duplication = unsafe { choice.output.DuplicateOutput(&device) }.map_err(|e| {
             let msg = hr_text(&e);
@@ -364,6 +363,7 @@ impl DesktopCapture {
             pointer_visible: false,
             pointer_x: 0,
             pointer_y: 0,
+            pointer_shape_buf: Vec::new(),
             received_frames: 0,
             recoveries: 0,
             access_lost_streak: 0,
@@ -464,23 +464,47 @@ impl DesktopCapture {
                 Ok(()) => {
                     // The duplicated desktop image never contains the cursor.
                     // Track its shape and position, then draw it when visible.
+                    let mut shape_changed = false;
                     if info.PointerShapeBufferSize > 0 {
                         if let Some(composer) = self.cursor.as_mut() {
-                            match fetch_pointer_shape(duplication, info.PointerShapeBufferSize as u32) {
-                                Ok((shape, data)) => composer.set_shape(&shape, &data),
+                            match fetch_pointer_shape(
+                                duplication,
+                                info.PointerShapeBufferSize,
+                                &mut self.pointer_shape_buf,
+                            ) {
+                                Ok(shape) => {
+                                    composer.set_shape(&shape, &self.pointer_shape_buf);
+                                    shape_changed = true;
+                                }
                                 Err(e) => {
                                     tracing::debug!(error = %e, "GetFramePointerShape failed")
                                 }
                             }
                         }
                     }
+                    let prev_visible = self.pointer_visible;
+                    let prev_x = self.pointer_x;
+                    let prev_y = self.pointer_y;
                     if info.LastMouseUpdateTime != 0 || info.PointerShapeBufferSize > 0 {
                         self.pointer_visible = info.PointerPosition.Visible.as_bool();
                         self.pointer_x = info.PointerPosition.Position.x;
                         self.pointer_y = info.PointerPosition.Position.y;
                     }
+                    let pointer_changed = shape_changed
+                        || self.pointer_visible != prev_visible
+                        || (self.pointer_visible
+                            && (self.pointer_x != prev_x || self.pointer_y != prev_y));
+                    // Pointer-only DXGI update with no new desktop pixels and
+                    // no visible cursor change: release and skip GPU copy.
+                    if info.LastPresentTime == 0 && info.AccumulatedFrames == 0 && !pointer_changed {
+                        drop(resource);
+                        let _ = duplication.ReleaseFrame();
+                        self.access_lost_streak = 0;
+                        return Ok(Grab::NoChange);
+                    }
                     let copy_result =
                         copy_resource(&self.context, self.frame.as_ref(), resource.as_ref());
+                    drop(resource);
                     let _ = duplication.ReleaseFrame();
                     copy_result?;
                     if self.pointer_visible {
@@ -561,7 +585,9 @@ impl DesktopCapture {
                 }
                 Err(e) => {
                     last = e.to_string();
-                    std::thread::sleep(Duration::from_millis(100));
+                    if attempt < 19 {
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
                 }
             }
         }
@@ -610,7 +636,7 @@ impl DesktopCapture {
                 // Success: swap in the new duplication and refresh the layout.
                 let rotation = rotation_degrees(desc.Rotation);
                 if (width, height) != (self.surface_width, self.surface_height) {
-                    self.frame = Some(make_frame_texture(&self.device, width, height)?);
+                    self.frame = Some(make_frame_texture(&self.device, width, height, true)?);
                 }
                 self.backend = Backend::Dxgi(duplication);
                 self.surface_width = width;
@@ -647,31 +673,28 @@ fn copy_resource(
 fn fetch_pointer_shape(
     duplication: &IDXGIOutputDuplication,
     buffer_size: u32,
-) -> Result<(DXGI_OUTDUPL_POINTER_SHAPE_INFO, Vec<u8>), CaptureError> {
+    data: &mut Vec<u8>,
+) -> Result<DXGI_OUTDUPL_POINTER_SHAPE_INFO, CaptureError> {
     unsafe {
         let mut required = 0u32;
         let mut info = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
-        let _ = duplication.GetFramePointerShape(
-            0,
-            std::ptr::null_mut(),
-            &mut required,
-            &mut info,
-        );
-        let size = buffer_size.max(required);
+        let size = buffer_size as usize;
         if size == 0 {
             return Err(CaptureError::Graphics("empty pointer shape".into()));
         }
-        let mut data = vec![0u8; size as usize];
+        if data.len() < size {
+            data.resize(size, 0);
+        }
         duplication
             .GetFramePointerShape(
-                size,
+                buffer_size,
                 data.as_mut_ptr() as *mut core::ffi::c_void,
                 &mut required,
                 &mut info,
             )
             .map_err(|e| CaptureError::Graphics(format!("GetFramePointerShape: {}", hr_text(&e))))?;
         data.truncate((required as usize).min(data.len()));
-        Ok((info, data))
+        Ok(info)
     }
 }
 
@@ -727,6 +750,7 @@ fn make_frame_texture(
     device: &ID3D11Device,
     width: u32,
     height: u32,
+    render_target: bool,
 ) -> Result<ID3D11Texture2D, CaptureError> {
     let desc = D3D11_TEXTURE2D_DESC {
         Width: width,
@@ -739,8 +763,12 @@ fn make_frame_texture(
             Quality: 0,
         },
         Usage: D3D11_USAGE_DEFAULT,
-        // Render target: the GPU cursor overlay is drawn onto this texture.
-        BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+        // Render target only when the GPU cursor overlay is drawn onto this texture.
+        BindFlags: if render_target {
+            D3D11_BIND_RENDER_TARGET.0 as u32
+        } else {
+            0
+        },
         CPUAccessFlags: 0,
         MiscFlags: 0,
     };
@@ -783,7 +811,7 @@ mod tests {
         };
         println!("WGC monitor: {name} {w}x{h}");
         assert!(w > 0 && h > 0);
-        let mut tex = Some(make_frame_texture(&device, w, h).expect("frame texture"));
+        let mut tex = Some(make_frame_texture(&device, w, h, false).expect("frame texture"));
         let mut got = false;
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while std::time::Instant::now() < deadline {

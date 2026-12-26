@@ -161,15 +161,16 @@ pub fn evaluate(rules: &GameRules, fg: &ForegroundInfo) -> Option<GameMatch> {
             reason: TriggerReason::Allowlisted,
         });
     }
-    if !rules.allowlist.iter().any(|e| !e.trim().is_empty()) {
-        if fg.is_fullscreen && !is_shell_process(&exe) {
-            return Some(GameMatch {
-                exe,
-                title: fg.title.clone(),
-                pid: fg.pid,
-                reason: TriggerReason::Fullscreen,
-            });
-        }
+    if !rules.allowlist.iter().any(|e| !e.trim().is_empty())
+        && fg.is_fullscreen
+        && !is_shell_process(&exe)
+    {
+        return Some(GameMatch {
+            exe,
+            title: fg.title.clone(),
+            pid: fg.pid,
+            reason: TriggerReason::Fullscreen,
+        });
     }
     None
 }
@@ -281,9 +282,31 @@ fn monitor_thread(
     }
 
     let mut current: Option<GameMatch> = None;
-    let evaluate_now = |current: &mut Option<GameMatch>| {
-        let fg = foreground_info();
+    let mut last_hwnd: isize = 0;
+    let mut last_fg: Option<ForegroundInfo> = None;
+    let mut evaluate_now = |current: &mut Option<GameMatch>, from_timer: bool| {
         let rules_now = rules.read().map(|r| r.clone()).unwrap_or_default();
+        let has_allowlist = rules_now.allowlist.iter().any(|e| !e.trim().is_empty());
+        let hwnd = unsafe { GetForegroundWindow() };
+        let hwnd_raw = hwnd.0 as isize;
+        let same_hwnd = hwnd_raw != 0 && hwnd_raw == last_hwnd;
+        // When an explicit allowlist is active, fullscreen state is unused, so
+        // timer ticks with an unchanged foreground window are pure no-ops.
+        if from_timer && has_allowlist && same_hwnd {
+            return;
+        }
+        let fg = if from_timer && same_hwnd {
+            if let Some(cached) = last_fg.as_mut() {
+                cached.is_fullscreen = is_fullscreen(hwnd);
+                Some(cached.clone())
+            } else {
+                foreground_info()
+            }
+        } else {
+            foreground_info()
+        };
+        last_hwnd = hwnd_raw;
+        last_fg = fg.clone();
         let decision = fg.as_ref().and_then(|info| evaluate(&rules_now, info));
         match (&*current, decision) {
             (None, Some(m)) => {
@@ -312,7 +335,7 @@ fn monitor_thread(
 
     // Initial check before blocking on GetMessageW.
     if !stop.load(Ordering::SeqCst) {
-        evaluate_now(&mut current);
+        evaluate_now(&mut current, false);
     }
     // Wake every 400 ms only as a fallback for fullscreen changes without a
     // foreground switch; `SetWinEventHook` wakes `GetMessageW` immediately.
@@ -323,8 +346,10 @@ fn monitor_thread(
         if !res.as_bool() || m.message == WM_QUIT {
             break;
         }
-        if m.message == WM_APP_FOREGROUND || m.message == WM_TIMER {
-            evaluate_now(&mut current);
+        if m.message == WM_APP_FOREGROUND {
+            evaluate_now(&mut current, false);
+        } else if m.message == WM_TIMER {
+            evaluate_now(&mut current, true);
         }
     }
     if timer_id != 0 {
@@ -421,11 +446,10 @@ fn is_fullscreen(hwnd: HWND) -> bool {
             return false;
         }
         let mon = info.rcMonitor;
-        let covers_monitor = rect.left <= mon.left
+        rect.left <= mon.left
             && rect.top <= mon.top
             && rect.right >= mon.right
-            && rect.bottom >= mon.bottom;
-        covers_monitor
+            && rect.bottom >= mon.bottom
     }
 }
 

@@ -99,6 +99,8 @@ pub struct Config {
     pub hotkey: String,
     /// Hotkey that starts and stops a manual screen recording, for example `Alt+R`.
     pub record_hotkey: String,
+    /// Hotkey that opens the in-game clip menu, for example `Alt+Z`.
+    pub menu_hotkey: String,
     /// Replay buffer length in seconds: 30, 60, 90, 120, 180 or 300.
     pub buffer_secs: u32,
     /// Output folder for clips. Empty means the user's Videos folder.
@@ -145,6 +147,7 @@ impl Default for Config {
         Self {
             hotkey: "Alt+X".into(),
             record_hotkey: "Alt+R".into(),
+            menu_hotkey: "Alt+Z".into(),
             buffer_secs: 60,
             output_dir: String::new(),
             allowlist: Vec::new(),
@@ -195,6 +198,10 @@ impl Config {
         self.record_hotkey = self.record_hotkey.trim().to_string();
         if parse_hotkey(&self.record_hotkey).is_none() {
             self.record_hotkey = "Alt+R".into();
+        }
+        self.menu_hotkey = self.menu_hotkey.trim().to_string();
+        if parse_hotkey(&self.menu_hotkey).is_none() {
+            self.menu_hotkey = "Alt+Z".into();
         }
         self.output_dir = self.output_dir.trim().to_string();
         self.microphone_device = self.microphone_device.trim().to_string();
@@ -319,17 +326,25 @@ pub fn default_output_dir() -> String {
 }
 
 fn known_videos_folder() -> Option<String> {
-    use windows::Win32::System::Com::CoTaskMemFree;
-    use windows::Win32::UI::Shell::{FOLDERID_Videos, KNOWN_FOLDER_FLAG, SHGetKnownFolderPath};
-    unsafe {
-        let path = SHGetKnownFolderPath(&FOLDERID_Videos, KNOWN_FOLDER_FLAG(0), None).ok()?;
-        if path.is_null() {
-            return None;
-        }
-        let text = path.to_string().ok();
-        CoTaskMemFree(Some(path.0 as *const _));
-        text.filter(|s| !s.is_empty())
-    }
+    static CACHED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            use windows::Win32::System::Com::CoTaskMemFree;
+            use windows::Win32::UI::Shell::{
+                FOLDERID_Videos, KNOWN_FOLDER_FLAG, SHGetKnownFolderPath,
+            };
+            unsafe {
+                let path =
+                    SHGetKnownFolderPath(&FOLDERID_Videos, KNOWN_FOLDER_FLAG(0), None).ok()?;
+                if path.is_null() {
+                    return None;
+                }
+                let text = path.to_string().ok();
+                CoTaskMemFree(Some(path.0 as *const _));
+                text.filter(|s| !s.is_empty())
+            }
+        })
+        .clone()
 }
 
 /// Maximum bytes the ring buffer may hold for this config.
@@ -345,6 +360,7 @@ mod tests {
     fn defaults_match_requirements() {
         let cfg = Config::default();
         assert_eq!(cfg.hotkey, "Alt+X");
+        assert_eq!(cfg.menu_hotkey, "Alt+Z");
         assert!(BUFFER_CHOICES.contains(&cfg.buffer_secs));
         assert_eq!(cfg.append_ok(), ());
     }

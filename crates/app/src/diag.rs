@@ -105,7 +105,7 @@ pub fn run_diagnose(out: Option<&str>) -> i32 {
 /// `--selftest <seconds> <out.mp4> [stats.txt]`: captures the desktop for a
 /// few seconds, buffers it, saves one MP4 and writes a benchmark report.
 pub fn run_selftest(seconds: f64, out_mp4: &str, stats: Option<&str>) -> i32 {
-    let lines = engine::run_selftest(seconds.max(0.5).min(600.0), Path::new(out_mp4));
+    let lines = engine::run_selftest(seconds.clamp(0.5, 600.0), Path::new(out_mp4));
     let ok = lines.iter().any(|l| l.starts_with("saved:"));
     let text = format!("{}\r\n", lines.join("\r\n"));
     let stats_path = stats.map(str::to_string).unwrap_or_else(|| format!("{out_mp4}.txt"));

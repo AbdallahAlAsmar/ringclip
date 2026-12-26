@@ -24,8 +24,7 @@ fn main() {
     let code = match args.first().map(String::as_str) {
         Some("--diagnose") => {
             init_logging();
-            let lines = diag::run_diagnose(args.get(1).map(String::as_str));
-            lines
+            diag::run_diagnose(args.get(1).map(String::as_str))
         }
         Some("--selftest") => {
             init_logging();
@@ -344,19 +343,25 @@ fn run_tray() {
         update::spawn_check(update_repo, false, notifier.clone(), tx.clone());
     }
 
+    // Trim startup-only committed pages before sitting idle in the system tray.
+    unsafe {
+        let _ = windows::Win32::System::ProcessStatus::K32EmptyWorkingSet(
+            windows::Win32::System::Threading::GetCurrentProcess(),
+        );
+    }
+
     // Blocks until Exit / tray close.
     app.run();
     tracing::info!("UI loop ended; stopping engine");
     monitor.stop();
 
     // Make sure the engine stops even if Exit was not the trigger.
-    notifier_cell
-        .get()
-        .map(Notifier::quit);
+    let _ = tx.send(EngineCommand::Shutdown);
+    drop(tx);
     let _ = engine_handle.join();
     // Engine is stopped; its receiver is dropped, so the bridge thread exits
     // once the detector sender is gone (dropped with monitor above).
-    let _ = det_tx_closed();
+    det_tx_closed();
     if let Some(b) = bridge {
         let _ = b.join();
     }

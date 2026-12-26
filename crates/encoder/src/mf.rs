@@ -176,7 +176,11 @@ pub unsafe fn make_output_sample(size: u32, alignment: u32) -> windows::core::Re
 /// Copies the bytes of a sample's contiguous buffer into a new `Vec`.
 pub unsafe fn sample_bytes(sample: &IMFSample) -> windows::core::Result<Vec<u8>> {
     unsafe {
-        let buffer = sample.ConvertToContiguousBuffer()?;
+        let buffer = if sample.GetBufferCount().unwrap_or(0) == 1 {
+            sample.GetBufferByIndex(0)?
+        } else {
+            sample.ConvertToContiguousBuffer()?
+        };
         let mut ptr: *mut u8 = std::ptr::null_mut();
         let mut len = 0u32;
         buffer.Lock(&mut ptr, None, Some(&mut len))?;

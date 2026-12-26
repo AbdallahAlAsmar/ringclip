@@ -73,6 +73,7 @@ const IDC_BLOCK_REM: i32 = 117;
 const IDC_DESKTOP: i32 = 118;
 const IDC_MICMODE: i32 = 119;
 const IDC_RECORD_HOTKEY: i32 = 120;
+const IDC_MENU_HOTKEY: i32 = 121;
 const IDC_HINT_SAVE: i32 = 301;
 const IDC_HINT_EXCLUDE: i32 = 303;
 const IDC_HINT_ALLOW: i32 = 304;
@@ -110,9 +111,10 @@ const SECTIONS: [(i32, &str, &str); 4] = [
 ];
 /// Outer frames drawn by the parent behind edit and list controls; the child
 /// controls sit 1 px inside so the frame stays visible.
-const FRAMES: [(i32, i32, i32, i32); 6] = [
-    (COL_X, 96, 152, 28),
-    (COL_X, 132, 152, 28),
+const FRAMES: [(i32, i32, i32, i32); 7] = [
+    (COL_X, 87, 152, 28),
+    (COL_X, 119, 152, 28),
+    (COL_X, 151, 152, 28),
     (COL_X, 292, 392, 28),
     (COL_X, 524, 400, 54),
     (44, 668, 234, 46),
@@ -145,6 +147,7 @@ static MIC_NAMES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// Original window procedure of the hotkey edit controls (after subclassing).
 static HOTKEY_OLD_PROC: AtomicIsize = AtomicIsize::new(0);
 static RECORD_OLD_PROC: AtomicIsize = AtomicIsize::new(0);
+static MENU_OLD_PROC: AtomicIsize = AtomicIsize::new(0);
 /// Set when the app picker window has closed, ending its modal loop.
 static PICKER_DONE: AtomicBool = AtomicBool::new(false);
 /// State of the open dropdown list (one at a time).
@@ -275,6 +278,26 @@ pub(crate) fn open_settings_window(shared: &mut UiShared) {
         build_controls(hwnd, &shared.config);
         let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
         let _ = UpdateWindow(hwnd);
+        // A short topmost flip brings the window to the front even when it is
+        // opened from the clip menu over a topmost fullscreen game.
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        );
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_NOTOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        );
         let _ = SetForegroundWindow(hwnd);
     }
 }
@@ -913,11 +936,13 @@ unsafe fn build_controls(hwnd: HWND, cfg: &Config) {
 
         let specs: Vec<ControlSpec> = vec![
             // ---- 01 Clip controls -------------------------------------------------
-            ControlSpec { class: w!("STATIC"), text: "Save clip hotkey".into(), style: static_style, ex_style: 0, x: INSET, y: 101, w: 140, h: 18, id: 0, font: FontKind::Label },
-            ControlSpec { class: w!("EDIT"), text: cfg.hotkey.clone(), style: hotkey_edit, ex_style: 0, x: COL_X + 1, y: 97, w: 150, h: 26, id: IDC_HOTKEY, font: FontKind::Input },
-            ControlSpec { class: w!("STATIC"), text: "Record hotkey".into(), style: static_style, ex_style: 0, x: INSET, y: 137, w: 140, h: 18, id: 0, font: FontKind::Label },
-            ControlSpec { class: w!("EDIT"), text: cfg.record_hotkey.clone(), style: hotkey_edit, ex_style: 0, x: COL_X + 1, y: 133, w: 150, h: 26, id: IDC_RECORD_HOTKEY, font: FontKind::Input },
-            ControlSpec { class: w!("BUTTON"), text: "Capture the desktop at all times (no game needed)".into(), style: owner_btn, ex_style: 0, x: COL_X, y: 170, w: 440, h: 22, id: IDC_DESKTOP, font: FontKind::Owner },
+            ControlSpec { class: w!("STATIC"), text: "Save clip hotkey".into(), style: static_style, ex_style: 0, x: INSET, y: 92, w: 140, h: 18, id: 0, font: FontKind::Label },
+            ControlSpec { class: w!("EDIT"), text: cfg.hotkey.clone(), style: hotkey_edit, ex_style: 0, x: COL_X + 1, y: 88, w: 150, h: 26, id: IDC_HOTKEY, font: FontKind::Input },
+            ControlSpec { class: w!("STATIC"), text: "Record hotkey".into(), style: static_style, ex_style: 0, x: INSET, y: 124, w: 140, h: 18, id: 0, font: FontKind::Label },
+            ControlSpec { class: w!("EDIT"), text: cfg.record_hotkey.clone(), style: hotkey_edit, ex_style: 0, x: COL_X + 1, y: 120, w: 150, h: 26, id: IDC_RECORD_HOTKEY, font: FontKind::Input },
+            ControlSpec { class: w!("STATIC"), text: "Clip menu hotkey".into(), style: static_style, ex_style: 0, x: INSET, y: 156, w: 140, h: 18, id: 0, font: FontKind::Label },
+            ControlSpec { class: w!("EDIT"), text: cfg.menu_hotkey.clone(), style: hotkey_edit, ex_style: 0, x: COL_X + 1, y: 152, w: 150, h: 26, id: IDC_MENU_HOTKEY, font: FontKind::Input },
+            ControlSpec { class: w!("BUTTON"), text: "Capture the desktop at all times (no game needed)".into(), style: owner_btn, ex_style: 0, x: COL_X, y: 182, w: 440, h: 20, id: IDC_DESKTOP, font: FontKind::Owner },
             // ---- 02 Clips ---------------------------------------------------------
             ControlSpec { class: w!("STATIC"), text: "Replay buffer".into(), style: static_style, ex_style: 0, x: INSET, y: 261, w: 140, h: 18, id: 0, font: FontKind::Label },
             ControlSpec { class: w!("BUTTON"), text: String::new(), style: owner_btn, ex_style: 0, x: COL_X, y: 256, w: 180, h: 28, id: IDC_BUFFER, font: FontKind::Owner },
@@ -970,6 +995,13 @@ unsafe fn build_controls(hwnd: HWND, cfg: &Config) {
                         hotkey_edit_proc as *const () as isize,
                     );
                     RECORD_OLD_PROC.store(old, Ordering::Relaxed);
+                } else if spec.id == IDC_MENU_HOTKEY {
+                    let old = SetWindowLongPtrW(
+                        ctl,
+                        GWLP_WNDPROC,
+                        hotkey_edit_proc as *const () as isize,
+                    );
+                    MENU_OLD_PROC.store(old, Ordering::Relaxed);
                 }
             }
         }
@@ -1058,7 +1090,7 @@ unsafe fn toggle_check(ctl: HWND) {
 }
 
 /// Label of a replay buffer choice, for example "30 seconds" or "5 minutes".
-fn buffer_label(secs: u32) -> String {
+pub(crate) fn buffer_label(secs: u32) -> String {
     if secs >= 120 && secs % 60 == 0 {
         format!("{} minutes", secs / 60)
     } else {
@@ -1585,7 +1617,7 @@ unsafe fn color_static(wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         let hdc = HDC(wparam.0 as *mut _);
         let ctl = HWND(lparam.0 as *mut _);
         let id = GetDlgCtrlID(ctl);
-        if id == IDC_HOTKEY || id == IDC_RECORD_HOTKEY {
+        if id == IDC_HOTKEY || id == IDC_RECORD_HOTKEY || id == IDC_MENU_HOTKEY {
             return color_edit(wparam, lparam);
         }
         let enabled = IsWindowEnabled(ctl).as_bool();
@@ -1774,7 +1806,7 @@ unsafe fn pick_apps_into(hwnd: HWND, list_id: i32) {
 }
 
 /// Names of exe files that own a visible top-level window, lower-case and sorted.
-fn running_apps() -> Vec<String> {
+pub(crate) fn running_apps() -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     unsafe {
         let ptr = &mut names as *mut Vec<String> as isize;
@@ -2143,6 +2175,13 @@ fn hotkey_label_from_vk(vk: u32) -> Option<String> {
     if pressed(VK_LWIN.0 as i32) || pressed(VK_RWIN.0 as i32) {
         modifiers |= MOD_WIN;
     }
+    hotkey_label(vk, modifiers)
+}
+
+/// Builds a hotkey label from a virtual-key code and modifier bits, or `None`
+/// when the combination cannot be used. Shared with the clip menu's settings
+/// page, which captures keys through the keyboard hook.
+pub(crate) fn hotkey_label(vk: u32, modifiers: u32) -> Option<String> {
     let hotkey = Hotkey { modifiers, vk };
     if modifiers == 0 && !hotkey.is_function_key() {
         return None;
@@ -2160,12 +2199,13 @@ unsafe extern "system" fn hotkey_edit_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     unsafe {
-        let is_record = GetDlgCtrlID(hwnd) == IDC_RECORD_HOTKEY;
-        let old = if is_record {
-            RECORD_OLD_PROC.load(Ordering::Relaxed)
-        } else {
-            HOTKEY_OLD_PROC.load(Ordering::Relaxed)
+        let ctl_id = GetDlgCtrlID(hwnd);
+        let (old, old_slot) = match ctl_id {
+            IDC_RECORD_HOTKEY => (&RECORD_OLD_PROC, 1u8),
+            IDC_MENU_HOTKEY => (&MENU_OLD_PROC, 2u8),
+            _ => (&HOTKEY_OLD_PROC, 0u8),
         };
+        let old = old.load(Ordering::Relaxed);
         match msg {
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 let vk = wparam.0 as u32;
@@ -2182,10 +2222,10 @@ unsafe extern "system" fn hotkey_edit_proc(
             WM_NCDESTROY if old != 0 => {
                 let old_proc: WNDPROC = std::mem::transmute(old);
                 let res = CallWindowProcW(old_proc, hwnd, msg, wparam, lparam);
-                if is_record {
-                    RECORD_OLD_PROC.store(0, Ordering::Relaxed);
-                } else {
-                    HOTKEY_OLD_PROC.store(0, Ordering::Relaxed);
+                match old_slot {
+                    1 => RECORD_OLD_PROC.store(0, Ordering::Relaxed),
+                    2 => MENU_OLD_PROC.store(0, Ordering::Relaxed),
+                    _ => HOTKEY_OLD_PROC.store(0, Ordering::Relaxed),
                 }
                 return res;
             }
@@ -2273,9 +2313,27 @@ unsafe fn save_settings(hwnd: HWND) -> bool {
             );
             return false;
         };
+        let menu_text = match GetDlgItem(Some(hwnd), IDC_MENU_HOTKEY) {
+            Ok(h) => get_text(h).trim().to_string(),
+            Err(_) => return false,
+        };
+        let Some(menu_hotkey) = parse_hotkey(&menu_text) else {
+            show_error(
+                hwnd,
+                &format!(
+                    "\"{menu_text}\" is not a valid menu hotkey.\nExamples: Alt+Z, Ctrl+Shift+M, F8."
+                ),
+            );
+            return false;
+        };
+        if record_hotkey == hotkey || menu_hotkey == hotkey || menu_hotkey == record_hotkey {
+            show_error(hwnd, "Use a different key or key combination for each hotkey.");
+            return false;
+        }
         let mut cfg = shared.config.clone();
         cfg.hotkey = hotkey.label();
         cfg.record_hotkey = record_hotkey.label();
+        cfg.menu_hotkey = menu_hotkey.label();
         if let Some(&secs) = BUFFER_CHOICES.get(choice_index_by_id(hwnd, IDC_BUFFER)) {
             cfg.buffer_secs = secs;
         }

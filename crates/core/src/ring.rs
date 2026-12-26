@@ -66,7 +66,7 @@ struct Gop {
     start_pts: i64,
     /// End timestamp of the newest frame.
     end_pts: i64,
-    samples: VecDeque<SampleRef>,
+    samples: Vec<SampleRef>,
     bytes: usize,
 }
 
@@ -115,6 +115,7 @@ pub struct RingBuffer {
     audio: [VecDeque<SampleRef>; AUDIO_TRACKS],
     video_bytes: usize,
     audio_bytes: [usize; AUDIO_TRACKS],
+    last_gop_len: usize,
     dropped_leading: u64,
     evicted_gops: u64,
 }
@@ -135,6 +136,7 @@ impl RingBuffer {
             audio: [VecDeque::new(), VecDeque::new()],
             video_bytes: 0,
             audio_bytes: [0; AUDIO_TRACKS],
+            last_gop_len: 8,
             dropped_leading: 0,
             evicted_gops: 0,
         }
@@ -143,8 +145,11 @@ impl RingBuffer {
     /// Drops all buffered video and audio samples.
     pub fn clear(&mut self) {
         self.gops.clear();
+        self.gops.shrink_to_fit();
         self.audio[0].clear();
+        self.audio[0].shrink_to_fit();
         self.audio[1].clear();
+        self.audio[1].shrink_to_fit();
         self.video_bytes = 0;
         self.audio_bytes = [0; AUDIO_TRACKS];
     }
@@ -231,11 +236,14 @@ impl RingBuffer {
         }
         let sample = Arc::new(sample);
         if sample.keyframe {
+            if let Some(prev) = self.gops.back() {
+                self.last_gop_len = prev.samples.len().max(8);
+            }
             let start_pts = sample.pts_100ns;
             let end_pts = sample.end_100ns();
             let bytes = sample.byte_len();
-            let mut samples = VecDeque::with_capacity(8);
-            samples.push_back(sample);
+            let mut samples = Vec::with_capacity(self.last_gop_len);
+            samples.push(sample);
             self.gops.push_back(Gop {
                 start_pts,
                 end_pts,
@@ -255,7 +263,7 @@ impl RingBuffer {
             gop.end_pts = gop.end_pts.max(sample.end_100ns());
             let bytes = sample.byte_len();
             gop.bytes += bytes;
-            gop.samples.push_back(sample);
+            gop.samples.push(sample);
             self.video_bytes += bytes;
         }
         self.trim();
@@ -275,6 +283,7 @@ impl RingBuffer {
 
     /// Evicts old video GOPs and audio outside the window.
     pub fn trim(&mut self) {
+        let mut evicted = false;
         // 1. Duration: evict the oldest GOP while the remainder still spans
         //    at least the configured duration.
         while self.gops.len() > 1 {
@@ -282,6 +291,7 @@ impl RingBuffer {
             let next_start = self.gops[1].start_pts;
             if last_end.saturating_sub(next_start) >= self.duration_100ns {
                 self.pop_oldest_gop();
+                evicted = true;
             } else {
                 break;
             }
@@ -291,8 +301,11 @@ impl RingBuffer {
             && self.gops.len() > 1
         {
             self.pop_oldest_gop();
+            evicted = true;
         }
-        self.trim_audio();
+        if evicted || self.gops.is_empty() {
+            self.trim_audio();
+        }
     }
 
     fn pop_oldest_gop(&mut self) {
@@ -340,15 +353,16 @@ impl RingBuffer {
             video.extend(gop.samples.iter().cloned());
         }
         let audio = std::array::from_fn(|track| {
-            self.audio[track]
-                .iter()
-                .filter(|s| {
-                    // Keep frames that overlap [start, end): drop frames that
-                    // end before the clip starts or start after it ends.
-                    s.end_100ns() > start && s.pts_100ns < end
-                })
-                .cloned()
-                .collect::<Vec<_>>()
+            let q = &self.audio[track];
+            // Audio queues are time-ordered; binary-search the [start, end) window.
+            let lo = q.partition_point(|s| s.end_100ns() <= start);
+            let hi = q.partition_point(|s| s.pts_100ns < end);
+            if lo >= hi {
+                return Vec::new();
+            }
+            let mut out = Vec::with_capacity(hi - lo);
+            out.extend(q.range(lo..hi).cloned());
+            out
         });
         Some(ClipSnapshot {
             start_pts_100ns: start,

@@ -105,6 +105,8 @@ pub struct HardwareVideoEncoder {
     out: OutputStreamInfo,
     /// Reused caller-allocated output sample when `!out.provides_samples`.
     reusable_out_sample: Option<IMFSample>,
+    /// Bounded cache mapping `ID3D11Texture2D` pointer -> `(IMFMediaBuffer, contiguous_len)`.
+    nv12_buffers: Vec<(usize, IMFMediaBuffer, u32)>,
     /// Latest sequence header (SPS/PPS in Annex-B) reported by the output type.
     headers: Vec<u8>,
     need_input: u32,
@@ -362,10 +364,11 @@ impl HardwareVideoEncoder {
                     alignment: info.cbAlignment,
                 },
                 reusable_out_sample: None,
+                nv12_buffers: Vec::with_capacity(8),
                 headers,
                 need_input: 0,
                 have_output: 0,
-                pending_pts: VecDeque::new(),
+                pending_pts: VecDeque::with_capacity(8),
                 last_submitted_pts: 0,
                 force_key_pending: false,
                 frames_submitted: 0,
@@ -423,14 +426,33 @@ impl HardwareVideoEncoder {
         force_key: bool,
     ) -> Result<Vec<EncodedVideoFrame>, EncodeError> {
         unsafe {
-            let buffer = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, texture, 0, false)
-                .map_err(|e| EncodeError::Encoder(format!("MFCreateDXGISurfaceBuffer: {}", fmt_err(&e))))?;
-            // Some encoders treat a surface buffer without a length as empty.
-            if let Ok(buffer2d) = buffer.cast::<IMF2DBuffer>() {
-                if let Ok(len) = buffer2d.GetContiguousLength() {
-                    let _ = buffer.SetCurrentLength(len);
+            let key = texture.as_raw() as usize;
+            let buffer = if let Some((_, buf, len)) =
+                self.nv12_buffers.iter().find(|(k, _, _)| *k == key)
+            {
+                if *len > 0 {
+                    let _ = buf.SetCurrentLength(*len);
                 }
-            }
+                buf.clone()
+            } else {
+                let buf = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, texture, 0, false)
+                    .map_err(|e| {
+                        EncodeError::Encoder(format!("MFCreateDXGISurfaceBuffer: {}", fmt_err(&e)))
+                    })?;
+                // Some encoders treat a surface buffer without a length as empty.
+                let mut contiguous_len = 0u32;
+                if let Ok(buffer2d) = buf.cast::<IMF2DBuffer>() {
+                    if let Ok(len) = buffer2d.GetContiguousLength() {
+                        let _ = buf.SetCurrentLength(len);
+                        contiguous_len = len;
+                    }
+                }
+                if self.nv12_buffers.len() >= 8 {
+                    self.nv12_buffers.remove(0);
+                }
+                self.nv12_buffers.push((key, buf.clone(), contiguous_len));
+                buf
+            };
             let sample = MFCreateSample()
                 .map_err(|e| EncodeError::Encoder(format!("MFCreateSample: {}", fmt_err(&e))))?;
             sample

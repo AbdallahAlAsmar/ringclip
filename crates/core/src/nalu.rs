@@ -157,18 +157,19 @@ pub const HEVC_PPS: u8 = 34;
 /// point where decoding can start.
 pub fn is_keyframe(data: &[u8], hevc: bool) -> bool {
     let mut found = false;
-    for_each_nal(data, |nal| {
-        let hit = match nal_unit_type(nal, hevc) {
-            Some(t) if hevc => matches!(t, 16..=21),
-            Some(t) => t == H264_IDR,
-            None => false,
-        };
-        if hit {
+    for_each_nal(data, |nal| match nal_unit_type(nal, hevc) {
+        Some(t) if hevc && matches!(t, 16..=21) => {
             found = true;
             false
-        } else {
-            true
         }
+        Some(t) if !hevc && t == H264_IDR => {
+            found = true;
+            false
+        }
+        // First VCL slice NAL decides the picture type; stop scanning P-frames.
+        Some(t) if hevc && t <= 31 => false,
+        Some(t) if !hevc && (1..=4).contains(&t) => false,
+        _ => true,
     });
     found
 }
@@ -185,6 +186,9 @@ pub fn has_parameter_sets(data: &[u8], hevc: bool) -> bool {
             Some(t) if hevc && t == HEVC_PPS => has_pps = true,
             Some(t) if !hevc && t == H264_SPS => has_sps = true,
             Some(t) if !hevc && t == H264_PPS => has_pps = true,
+            // Parameter sets precede VCL slice NALs in an access unit.
+            Some(t) if hevc && t <= 31 => return false,
+            Some(t) if !hevc && (1..=5).contains(&t) => return false,
             _ => {}
         }
         !(has_vps && has_sps && has_pps)
@@ -195,13 +199,12 @@ pub fn has_parameter_sets(data: &[u8], hevc: bool) -> bool {
 /// Rewrites an access unit as 4-byte length-prefixed NAL units (MP4 sample
 /// format for `avcC` / `hvcC` with `lengthSizeMinusOne == 3`).
 pub fn to_length_prefixed(data: &[u8]) -> Vec<u8> {
-    let nals = split_nals(data);
-    let total: usize = nals.iter().map(|n| n.len() + 4).sum();
-    let mut out = Vec::with_capacity(total);
-    for nal in nals {
+    let mut out = Vec::with_capacity(data.len() + 8);
+    for_each_nal(data, |nal| {
         out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
         out.extend_from_slice(nal);
-    }
+        true
+    });
     out
 }
 

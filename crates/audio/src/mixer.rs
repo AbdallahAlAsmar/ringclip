@@ -97,8 +97,9 @@ impl SourceQueue {
         self.segments.back().map(Segment::end_frame)
     }
 
-    fn mix_into(&mut self, window_start: i64, acc: &mut [[f32; 2]]) {
+    fn mix_into(&mut self, window_start: i64, acc: &mut [[f32; 2]]) -> bool {
         let window_end = window_start + acc.len() as i64;
+        let mut mixed_any = false;
         while let Some(front) = self.segments.front() {
             if front.end_frame() <= window_start {
                 self.segments.pop_front();
@@ -119,10 +120,14 @@ impl SourceQueue {
             let dst_off = (overlap_start - window_start) as usize;
             let src_off = (overlap_start - seg.start_frame) as usize;
             let count = (overlap_end - overlap_start) as usize;
-            for i in 0..count {
-                acc[dst_off + i][0] += seg.frames[src_off + i][0];
-                acc[dst_off + i][1] += seg.frames[src_off + i][1];
+            for (dst, src) in acc[dst_off..dst_off + count]
+                .iter_mut()
+                .zip(&seg.frames[src_off..src_off + count])
+            {
+                dst[0] += src[0];
+                dst[1] += src[1];
             }
+            mixed_any = true;
         }
         while let Some(front) = self.segments.front() {
             if front.end_frame() <= window_end {
@@ -131,6 +136,7 @@ impl SourceQueue {
                 break;
             }
         }
+        mixed_any
     }
 }
 
@@ -256,14 +262,20 @@ impl PcmMixer {
             };
             self.acc.clear();
             self.acc.resize(len as usize, [0.0f32; 2]);
+            let mut mixed_any = false;
             for q in &mut self.sources {
-                q.mix_into(cur, &mut self.acc);
+                mixed_any |= q.mix_into(cur, &mut self.acc);
             }
-            let mut bytes = Vec::with_capacity(self.acc.len() * 8);
-            for &frame in &self.acc {
-                bytes.extend_from_slice(&soft_clip(frame[0]).to_le_bytes());
-                bytes.extend_from_slice(&soft_clip(frame[1]).to_le_bytes());
-            }
+            let bytes = if mixed_any {
+                let mut bytes = Vec::with_capacity(self.acc.len() * 8);
+                for &frame in &self.acc {
+                    bytes.extend_from_slice(&soft_clip(frame[0]).to_le_bytes());
+                    bytes.extend_from_slice(&soft_clip(frame[1]).to_le_bytes());
+                }
+                bytes
+            } else {
+                vec![0u8; self.acc.len() * 8]
+            };
             out.push((frame_to_pts_100ns(cur), bytes));
             cur += len;
         }
@@ -283,7 +295,18 @@ pub fn to_stereo_f32_48k(format: PcmFormat, pcm: &[u8], frames: u32) -> Vec<[f32
     if pcm.len() < expected {
         return Vec::new();
     }
+    const INV_I16: f32 = 1.0 / 32768.0;
     let ch = format.channels as usize;
+    // Fast path for the common 48 kHz stereo float32 mix format.
+    if format.sample_rate == MIX_RATE && ch == 2 && format.kind == PcmKind::F32 {
+        let mut out = Vec::with_capacity(frames);
+        for chunk in pcm[..expected].chunks_exact(8) {
+            let l = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let r = f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+            out.push([sanitize_sample(l), sanitize_sample(r)]);
+        }
+        return out;
+    }
     let read_frame = |idx: usize| -> [f32; 2] {
         match format.kind {
             PcmKind::F32 => {
@@ -308,9 +331,9 @@ pub fn to_stereo_f32_48k(format: PcmFormat, pcm: &[u8], frames: u32) -> Vec<[f32
             }
             PcmKind::I16 => {
                 let base = idx * ch * 2;
-                let l = i16::from_le_bytes([pcm[base], pcm[base + 1]]) as f32 / 32768.0;
+                let l = i16::from_le_bytes([pcm[base], pcm[base + 1]]) as f32 * INV_I16;
                 let r = if ch >= 2 {
-                    i16::from_le_bytes([pcm[base + 2], pcm[base + 3]]) as f32 / 32768.0
+                    i16::from_le_bytes([pcm[base + 2], pcm[base + 3]]) as f32 * INV_I16
                 } else {
                     l
                 };
