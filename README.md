@@ -22,8 +22,8 @@ Press one hotkey to save the last 30 seconds to 5 minutes of gameplay as an `.mp
 - **Automatic game detection:** starts and stops the buffer when a game is in the foreground. Includes a game allowlist and a blocklist.
 - **Desktop capture:** optional mode that keeps the buffer running at all times, with or without a game.
 - **Audio:** system sound or game-only sound, plus an optional microphone mixed into one playable track (or on a separate labeled track).
-- **Lightweight:** one small `.exe` file, no installer, plain Win32 tray app, low CPU and GPU use.
-- **Auto-update:** checks GitHub Releases on startup and installs a newer version.
+- **Lightweight:** one ~2.2 MB `.exe`, no installer, plain Win32 tray app (~2.2% of one core / ~36 MB peak RAM during 60 fps hardware capture).
+- **Auto-update:** checks GitHub Releases on startup, shows progress, verifies SHA-256, swaps in place, restarts, and cleans up old/temp files.
 
 ## Requirements
 
@@ -64,10 +64,10 @@ If your antivirus flags the file:
 ## Usage
 
 - Press **Alt+X** to save the last part of the replay buffer as `ringclip_<app>_<date>_<time>.mp4`.
-- Left-click the tray icon to open settings. Right-click to open the tray menu: **Save clip now**, **Open clips folder**, **Play last clip**, **Settings...**, **Check for updates...**, **Exit**.
-- Press **Alt+Z** (or your own clip menu hotkey) to open the clip menu over a game. The menu lists every clip in pages (**Prev** / **Next**) and has **Save clip**, **Record**, **Folder** and **Settings** buttons.
-- Click a clip row to play it inside the menu. The controls sit on the video, like a video site player: seek bar (click or drag), **Pause/Play**, **Prev**, **Next**, **Mute**, **Vol -**, **Vol +**, **Open**, **Folder**, **Full** (fills the monitor) and **Back**. A click on the video pauses or resumes. The controls hide after a few seconds without mouse movement while a clip plays, and return when you move the mouse.
-- **Settings** in the clip menu opens a settings page inside the menu: the three hotkeys (click a box, then press the keys), replay buffer length, desktop capture and microphone. **Save changes** applies at once. **More…** opens the full settings window for audio and game lists.
+- Left-click the tray icon to open settings. Right-click to open the tray menu: **Save clip now**, **Start/stop recording**, **Open clips folder**, **Play last clip**, **Clip menu**, **Settings...**, **Check for updates...**, **Exit**.
+- Press **Alt+Z** (or your own clip menu hotkey) to open the clip menu over a game. It includes game filter pills, paged clip browsing, and **Save clip**, **Record**, **Folder** and **Settings** buttons.
+- Click a clip row to play it inside the menu with YouTube-style on-video controls: seek bar (click or drag with hover timestamp), **Prev**, **Play/Pause**, **Next**, **Mute**, draggable volume slider, **Clips**, **Open**, **Folder** and **Fullscreen**. Clicking the video toggles play/pause, and controls auto-hide while playing until you move the mouse.
+- **Settings** in the clip menu opens all four settings tabs directly inside the menu (**General**, **Clips**, **Audio**, **Games**) with no separate window — click a hotkey box to rebind, pick running apps with one click, adjust buffer length/codec/FPS/audio, and save immediately.
 - In settings you can change the save clip hotkey, the record hotkey, the clip menu hotkey, replay buffer length, output folder, microphone, audio mode, app lists, desktop capture and start with Windows.
 - The **Add app...** buttons show a list of open apps. You pick apps from the list, so no typing of `.exe` names is needed.
 
@@ -78,11 +78,12 @@ If your antivirus flags the file:
 
 ## Automatic updates
 
-When you publish a new [Release](../../releases/latest), ringclip downloads `ringclip.exe` from that release, replaces itself and restarts.
+When you publish a new [Release](../../releases/latest), ringclip downloads `ringclip.exe` from that release, verifies its SHA-256 checksum against the release notes, replaces itself, restarts, and cleans up temporary files.
 
 - Releases built by the GitHub workflow point to the repository that built them. No setting is needed.
 - For local builds, set `"update_repo": "owner/ringclip"` in `config.json`, or build with the `RINGCLIP_UPDATE_REPO` environment variable.
-- Use **Check for updates...** in the tray menu to check at any time.
+- Use **Check for updates...** in the tray menu to check at any time. Live overlay toasts track every step (**Checking**, **Downloading %**, **Verifying**, **Installing**, and **Updated** after restart).
+- After restarting into the new version and waiting for the previous process to exit, ringclip automatically deletes `ringclip.exe.old` and `%LOCALAPPDATA%\ringclip\update\ringclip-new.exe`.
 - With no repository set, updates are off and ringclip makes no network request.
 
 ## Configuration
@@ -92,6 +93,7 @@ Settings are saved in `%APPDATA%\ringclip\config.json`. Logs are in `%LOCALAPPDA
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `hotkey` | `Alt+X` | Global hotkey that saves a clip. |
+| `record_hotkey` | `Alt+R` | Global hotkey that starts/stops manual recording. |
 | `menu_hotkey` | `Alt+Z` | Global hotkey that opens the clip menu. |
 | `buffer_secs` | `60` | Replay buffer length: 30, 60, 90, 120, 180 or 300. |
 | `output_dir` | Videos folder | Folder for saved clips. |
@@ -131,8 +133,8 @@ cargo test
 3. Create and push a version tag:
 
 ```powershell
-git tag v0.2.0
-git push origin v0.2.0
+git tag v0.2.8
+git push origin v0.2.8
 ```
 
 The **Release** workflow tests, builds and publishes `ringclip.exe` to GitHub Releases. That file is also what the auto-update downloads.
@@ -160,12 +162,12 @@ ringclip --help [file]                write this help
 | Crate | Role |
 | --- | --- |
 | `crates/app` | Tray binary, replay engine and GitHub updater. |
-| `crates/capture` | DXGI Desktop Duplication capture. |
+| `crates/capture` | DXGI Desktop Duplication capture with `Windows.Graphics.Capture` fallback. |
 | `crates/encoder` | Hardware video encoding, BGRA to NV12 conversion, cross-GPU frame copy. |
-| `crates/audio` | WASAPI loopback and microphone capture, AAC encoding. |
+| `crates/audio` | WASAPI loopback and microphone capture, mixing, AAC encoding. |
 | `crates/muxer` | MP4 writer. |
 | `crates/detector` | Foreground game detection. |
-| `crates/ui` | Win32 tray icon, menu and settings window. |
+| `crates/ui` | Self-healing Win32 tray icon, toast overlay, `Alt+Z` clip menu/player and settings. |
 | `crates/core` | Config, ring buffer, clock, hotkeys and autostart. |
 
 ## Contributing
