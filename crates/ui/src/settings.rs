@@ -16,7 +16,7 @@ use crate::brand::{self, Face};
 use crate::{NoticeKind, UiShared, pcwstr, register_class, shared_from, wide};
 use ringclip_audio::list_microphones;
 use ringclip_core::autostart;
-use ringclip_core::config::{AudioMode, BUFFER_CHOICES, MicMode, default_output_dir};
+use ringclip_core::config::{AudioMode, BUFFER_CHOICES, MicMode, VideoCodec, default_output_dir};
 use ringclip_core::hotkey::{Hotkey, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN};
 use ringclip_core::{Config, hotkey::parse_hotkey};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -25,13 +25,14 @@ use windows::Win32::Foundation::{
     COLORREF, CloseHandle, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_CLOAKED, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmGetWindowAttribute, DwmSetWindowAttribute,
+    DWMWA_CLOAKED, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_ROUND, DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreatePen, CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
     DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteObject, EndPaint, GetDC, GetStockObject, HBRUSH, HDC,
     HGDIOBJ, InvalidateRect, LineTo, MoveToEx, NULL_PEN, PAINTSTRUCT, PS_SOLID, Polygon, ReleaseDC,
-    SelectObject, SetBkColor, SetBkMode, SetTextColor, UpdateWindow,
+    ScreenToClient, SelectObject, SetBkColor, SetBkMode, SetTextColor, UpdateWindow,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -43,8 +44,9 @@ use windows::Win32::UI::Controls::{
     ODT_BUTTON, ODT_LISTBOX,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetKeyState, IsWindowEnabled, SetCapture, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE,
-    VK_HOME, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT, VK_UP,
+    EnableWindow, GetKeyState, IsWindowEnabled, SetCapture, TME_LEAVE, TRACKMOUSEEVENT,
+    TrackMouseEvent, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LWIN, VK_MENU,
+    VK_RETURN, VK_RWIN, VK_SHIFT, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
@@ -74,6 +76,11 @@ const IDC_DESKTOP: i32 = 118;
 const IDC_MICMODE: i32 = 119;
 const IDC_RECORD_HOTKEY: i32 = 120;
 const IDC_MENU_HOTKEY: i32 = 121;
+const IDC_CODEC: i32 = 122;
+const IDC_FPS: i32 = 123;
+const IDC_BITRATE: i32 = 124;
+const IDC_MEMCAP: i32 = 125;
+const IDC_SUBFOLDER: i32 = 126;
 const IDC_HINT_SAVE: i32 = 301;
 const IDC_HINT_EXCLUDE: i32 = 303;
 const IDC_HINT_ALLOW: i32 = 304;
@@ -83,10 +90,11 @@ const IDC_SAVE: i32 = 1; // IDOK
 const IDC_CANCEL: i32 = 2; // IDCANCEL
 const BN_CLICKED_CODE: u16 = 0;
 const LBN_DBLCLK_CODE: u16 = 2;
+const WM_MOUSELEAVE: u32 = 0x02A3;
 
 // Client-area layout (pixels at 96 DPI, 4 px base spacing).
 const CLIENT_W: i32 = 720;
-const CLIENT_H: i32 = 800;
+const CLIENT_H: i32 = 876;
 const PAD: i32 = 28;
 const RIGHT: i32 = CLIENT_W - PAD;
 const COL_X: i32 = 196;
@@ -95,19 +103,22 @@ const INSET: i32 = PAD + 16;
 const LIST_ITEM_H: i32 = 24;
 const RADIUS: i32 = 3;
 const CARD_RADIUS: i32 = 4;
+/// Vertical shift applied to cards 03, 04 and the footer to make room for
+/// the extra codec / fps / bitrate / memory cap / subfolder row in card 02.
+const DY: i32 = 76;
 /// Card rectangles: x, y, width, height.
 const CARDS: [(i32, i32, i32, i32); 4] = [
-    (PAD, 54, 664, 150),  // 01 Clip controls
-    (PAD, 214, 664, 118), // 02 Clips
-    (PAD, 342, 664, 252), // 03 Audio
-    (PAD, 604, 664, 120), // 04 Games
+    (PAD, 54, 664, 150),        // 01 Clip controls
+    (PAD, 214, 664, 118 + DY),  // 02 Clips
+    (PAD, 342 + DY, 664, 252),  // 03 Audio
+    (PAD, 604 + DY, 664, 120),  // 04 Games
 ];
 /// Numbered card titles: y, number, name.
 const SECTIONS: [(i32, &str, &str); 4] = [
     (66, "01", "CLIP CONTROLS"),
     (226, "02", "CLIPS"),
-    (354, "03", "AUDIO"),
-    (616, "04", "GAMES"),
+    (354 + DY, "03", "AUDIO"),
+    (616 + DY, "04", "GAMES"),
 ];
 /// Outer frames drawn by the parent behind edit and list controls; the child
 /// controls sit 1 px inside so the frame stays visible.
@@ -116,9 +127,9 @@ const FRAMES: [(i32, i32, i32, i32); 7] = [
     (COL_X, 119, 152, 28),
     (COL_X, 151, 152, 28),
     (COL_X, 292, 392, 28),
-    (COL_X, 524, 400, 54),
-    (44, 668, 234, 46),
-    (376, 668, 222, 46),
+    (COL_X, 524 + DY, 400, 54),
+    (44, 668 + DY, 234, 46),
+    (376, 668 + DY, 222, 46),
 ];
 
 const DROPDOWN_CLASS: &str = "RingClipDropdown";
@@ -138,6 +149,14 @@ const PICKER_PAD: i32 = 20;
 const AUDIO_MODES: [AudioMode; 3] = [AudioMode::All, AudioMode::GameOnly, AudioMode::Exclude];
 /// Order of the entries in the "Microphone mode" choice field.
 const MIC_MODES: [MicMode; 2] = [MicMode::Mix, MicMode::Separate];
+/// Order of the entries in the "Codec" choice field.
+const CODEC_CHOICES: [VideoCodec; 2] = [VideoCodec::H264, VideoCodec::Hevc];
+/// Order of the entries in the "FPS" choice field.
+const FPS_CHOICES: [u32; 2] = [60, 30];
+/// Order of the entries in the "Bitrate" choice field (0 = Auto).
+const BITRATE_CHOICES: [u32; 7] = [0, 6_000, 10_000, 15_000, 20_000, 30_000, 50_000];
+/// Order of the entries in the "RAM cap" choice field (MiB).
+const MEMCAP_CHOICES: [u32; 6] = [128, 256, 384, 512, 768, 1024];
 const TEXT_LINE: u32 = DT_SINGLELINE.0 | DT_VCENTER.0 | DT_NOPREFIX.0;
 
 /// Device ids shown in the microphone choice; index 0 is the default microphone.
@@ -150,6 +169,55 @@ static RECORD_OLD_PROC: AtomicIsize = AtomicIsize::new(0);
 static MENU_OLD_PROC: AtomicIsize = AtomicIsize::new(0);
 /// Set when the app picker window has closed, ending its modal loop.
 static PICKER_DONE: AtomicBool = AtomicBool::new(false);
+/// Hover state of the custom header close button on the settings window.
+static SETTINGS_CLOSE_HOVER: AtomicBool = AtomicBool::new(false);
+/// Hover state of the custom header close button on the app picker window.
+static PICKER_CLOSE_HOVER: AtomicBool = AtomicBool::new(false);
+
+const MIN_CLIENT_W: i32 = 540;
+const MIN_CLIENT_H: i32 = 600;
+const RESIZE_BORDER: i32 = 6;
+const RESIZE_CORNER: i32 = 12;
+
+/// Stored design-time geometry for every child control of the settings window.
+struct ControlLayout {
+    hwnd: isize,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    id: i32,
+    font: FontKind,
+}
+
+static SETTINGS_LAYOUTS: Mutex<Vec<ControlLayout>> = Mutex::new(Vec::new());
+/// Current scaled `(sx, sy)` stored for owner-drawn fonts / list item heights.
+static SETTINGS_SIZE: Mutex<(i32, i32)> = Mutex::new((CLIENT_W, CLIENT_H));
+
+fn settings_client_size() -> (i32, i32) {
+    SETTINGS_SIZE
+        .lock()
+        .map(|s| *s)
+        .unwrap_or((CLIENT_W, CLIENT_H))
+}
+
+fn settings_close_rect(cw: i32, ch: i32) -> RECT {
+    let sx = cw as f32 / CLIENT_W as f32;
+    let sy = ch as f32 / CLIENT_H as f32;
+    RECT {
+        left: ((CLIENT_W - 44) as f32 * sx).round() as i32,
+        top: (12.0 * sy).round() as i32,
+        right: ((CLIENT_W - 12) as f32 * sx).round() as i32,
+        bottom: (40.0 * sy).round() as i32,
+    }
+}
+
+const PICKER_CLOSE_RECT: RECT = RECT {
+    left: PICKER_CLIENT_W - 40,
+    top: 10,
+    right: PICKER_CLIENT_W - 10,
+    bottom: 36,
+};
 /// State of the open dropdown list (one at a time).
 struct DropdownState {
     items: Vec<String>,
@@ -174,6 +242,7 @@ static PICKER_RESULT: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Fonts used by the settings window and the picker. Created once and kept
 /// for the process lifetime (a few KiB).
+#[derive(Clone, Copy)]
 struct UiFonts {
     label: isize,
     hint: isize,
@@ -188,23 +257,98 @@ struct UiFonts {
     list: isize,
 }
 
+impl UiFonts {
+    unsafe fn create_scaled(sf: f32) -> Self {
+        let px = |base: f32| (base * sf).round().max(8.0) as i32;
+        unsafe {
+            Self {
+                label: brand::font(Face::Medium, px(12.0)),
+                hint: brand::font(Face::Regular, px(11.0)),
+                input: brand::font(Face::Regular, px(13.0)),
+                button: brand::font(Face::SemiBold, px(13.0)),
+                button_small: brand::font(Face::SemiBold, px(11.0)),
+                title: brand::font(Face::DisplayBold, px(30.0)),
+                picker_title: brand::font(Face::DisplayBold, px(26.0)),
+                section: brand::font(Face::DisplayBold, px(17.0)),
+                eyebrow: brand::font(Face::SemiBold, px(10.0)),
+                choice: brand::font(Face::Regular, px(12.0)),
+                list: brand::font(Face::Regular, px(12.0)),
+            }
+        }
+    }
+
+    unsafe fn delete(self) {
+        for raw in [
+            self.label,
+            self.hint,
+            self.input,
+            self.button,
+            self.button_small,
+            self.title,
+            self.picker_title,
+            self.section,
+            self.eyebrow,
+            self.choice,
+            self.list,
+        ] {
+            if raw != 0 {
+                unsafe {
+                    let _ = DeleteObject(HGDIOBJ(raw as *mut _));
+                }
+            }
+        }
+    }
+}
+
 fn ui_fonts() -> &'static UiFonts {
     static FONTS: OnceLock<UiFonts> = OnceLock::new();
-    FONTS.get_or_init(|| unsafe {
-        UiFonts {
-            label: brand::font(Face::Medium, 12),
-            hint: brand::font(Face::Regular, 11),
-            input: brand::font(Face::Regular, 13),
-            button: brand::font(Face::SemiBold, 13),
-            button_small: brand::font(Face::SemiBold, 11),
-            title: brand::font(Face::DisplayBold, 30),
-            picker_title: brand::font(Face::DisplayBold, 26),
-            section: brand::font(Face::DisplayBold, 17),
-            eyebrow: brand::font(Face::SemiBold, 10),
-            choice: brand::font(Face::Regular, 12),
-            list: brand::font(Face::Regular, 12),
+    FONTS.get_or_init(|| unsafe { UiFonts::create_scaled(1.0) })
+}
+
+static SCALED_FONTS: Mutex<Option<(i32, UiFonts)>> = Mutex::new(None);
+/// Previous scaled font set kept alive until the next step so pending GDI paints stay valid.
+static RETIRED_FONTS: Mutex<Option<UiFonts>> = Mutex::new(None);
+
+fn active_fonts() -> UiFonts {
+    if let Ok(guard) = SCALED_FONTS.lock() {
+        if let Some((_, f)) = *guard {
+            return f;
         }
-    })
+    }
+    *ui_fonts()
+}
+
+/// Ensures scaled fonts match `sf` (quantized to 5% steps). Returns `Some(fonts)`
+/// when the font set changed and child controls should receive `WM_SETFONT`.
+fn ensure_scaled_fonts(sf: f32) -> Option<UiFonts> {
+    let pct = (sf * 20.0).round() as i32;
+    if pct == 20 {
+        let mut guard = SCALED_FONTS.lock().ok()?;
+        if let Some((_, old)) = guard.take() {
+            if let Ok(mut ret) = RETIRED_FONTS.lock() {
+                if let Some(prev) = ret.replace(old) {
+                    unsafe { prev.delete() };
+                }
+            }
+            return Some(*ui_fonts());
+        }
+        return None;
+    }
+    let mut guard = SCALED_FONTS.lock().ok()?;
+    if let Some((cur_pct, _)) = *guard {
+        if cur_pct == pct {
+            return None;
+        }
+    }
+    let created = unsafe { UiFonts::create_scaled(pct as f32 / 20.0) };
+    if let Some((_, old)) = guard.replace((pct, created)) {
+        if let Ok(mut ret) = RETIRED_FONTS.lock() {
+            if let Some(prev) = ret.replace(old) {
+                unsafe { prev.delete() };
+            }
+        }
+    }
+    Some(created)
 }
 
 fn deep_ink_brush() -> HBRUSH {
@@ -248,17 +392,50 @@ pub(crate) fn open_settings_window(shared: &mut UiShared) {
                 windows::Win32::Graphics::Gdi::COLOR_3DFACE.0,
             );
         });
-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;
+        let style = WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE;
         let ex = WS_EX_APPWINDOW;
-        let (win_w, win_h) = window_size_for_client(style, ex, CLIENT_W, CLIENT_H);
+        // WM_NCCALCSIZE returns 0, so outer window size equals exact client size.
+        let mut work = RECT::default();
+        let have_work = SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some(&mut work as *mut RECT as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok();
+        let (pos_x, pos_y, win_w, win_h) = match shared.config.settings_bounds {
+            Some([sx, sy, sw, sh]) => {
+                let w = sw.clamp(MIN_CLIENT_W, if have_work { (work.right - work.left).max(MIN_CLIENT_W) } else { 4096 });
+                let h = sh.clamp(MIN_CLIENT_H, if have_work { (work.bottom - work.top).max(MIN_CLIENT_H) } else { 4096 });
+                let (x, y) = if have_work {
+                    (
+                        sx.clamp(work.left, (work.right - w).max(work.left)),
+                        sy.clamp(work.top, (work.bottom - h).max(work.top)),
+                    )
+                } else {
+                    (sx, sy)
+                };
+                (x, y, w, h)
+            }
+            None if have_work => (
+                work.left + ((work.right - work.left) - CLIENT_W) / 2,
+                work.top + ((work.bottom - work.top) - CLIENT_H) / 2,
+                CLIENT_W,
+                CLIENT_H,
+            ),
+            None => (CW_USEDEFAULT, CW_USEDEFAULT, CLIENT_W, CLIENT_H),
+        };
+        if let Ok(mut s) = SETTINGS_SIZE.lock() {
+            *s = (win_w, win_h);
+        }
         let title = wide("RINGCLIP — Settings");
         let hwnd = match CreateWindowExW(
             ex,
             pcwstr(&class_name),
             pcwstr(&title),
             style,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
+            pos_x,
+            pos_y,
             win_w,
             win_h,
             None,
@@ -276,6 +453,9 @@ pub(crate) fn open_settings_window(shared: &mut UiShared) {
         shared.settings_hwnd = hwnd;
         brand_window(hwnd);
         build_controls(hwnd, &shared.config);
+        if win_w != CLIENT_W || win_h != CLIENT_H {
+            layout_settings_controls(hwnd, win_w, win_h);
+        }
         let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
         let _ = UpdateWindow(hwnd);
         // A short topmost flip brings the window to the front even when it is
@@ -310,6 +490,14 @@ unsafe fn brand_window(hwnd: HWND) {
             hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE,
             &on as *const u32 as *const _,
+            std::mem::size_of::<u32>() as u32,
+        );
+        // Rounded corners on Windows 11 borderless windows (no-op on Win 10).
+        let corner = DWMWCP_ROUND.0 as u32;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const u32 as *const _,
             std::mem::size_of::<u32>() as u32,
         );
         let icon = crate::icon::app_icon();
@@ -438,18 +626,34 @@ fn is_hint_id(id: i32) -> bool {
 
 /// True for the owner-drawn checkboxes.
 fn is_check_id(id: i32) -> bool {
-    matches!(id, IDC_DESKTOP | IDC_MIC | IDC_AUTOSTART)
+    matches!(id, IDC_DESKTOP | IDC_MIC | IDC_AUTOSTART | IDC_SUBFOLDER)
 }
 
 /// True for the owner-drawn value choice buttons.
 fn is_choice_id(id: i32) -> bool {
-    matches!(id, IDC_BUFFER | IDC_MICDEV | IDC_MICMODE | IDC_AUDIOMODE)
+    matches!(
+        id,
+        IDC_BUFFER | IDC_CODEC | IDC_FPS | IDC_BITRATE | IDC_MEMCAP | IDC_MICDEV | IDC_MICMODE | IDC_AUDIOMODE
+    )
 }
 
 /// Values shown by a choice field, in click order.
 fn choice_items(id: i32) -> Vec<String> {
     match id {
         IDC_BUFFER => BUFFER_CHOICES.iter().map(|&s| buffer_label(s)).collect(),
+        IDC_CODEC => CODEC_CHOICES.iter().map(|c| c.label().to_string()).collect(),
+        IDC_FPS => FPS_CHOICES.iter().map(|&f| format!("{f} fps")).collect(),
+        IDC_BITRATE => BITRATE_CHOICES
+            .iter()
+            .map(|&kbps| {
+                if kbps == 0 {
+                    "Auto".to_string()
+                } else {
+                    format!("{} Mbps", kbps / 1000)
+                }
+            })
+            .collect(),
+        IDC_MEMCAP => MEMCAP_CHOICES.iter().map(|&mb| format!("{mb} MB")).collect(),
         IDC_MICDEV => {
             let mut items = vec!["(Default microphone)".to_string()];
             if let Ok(names) = MIC_NAMES.lock() {
@@ -706,7 +910,7 @@ unsafe fn paint_dropdown(hwnd: HWND) {
                         right: row_rc.right - 10,
                         bottom: row_rc.bottom,
                     },
-                    brand::hgdi(ui_fonts().choice),
+                    brand::hgdi(active_fonts().choice),
                     brand::CHALK,
                     TEXT_LINE | DT_LEFT.0 | DT_END_ELLIPSIS.0,
                     0,
@@ -949,38 +1153,55 @@ unsafe fn build_controls(hwnd: HWND, cfg: &Config) {
             ControlSpec { class: w!("STATIC"), text: "Output folder".into(), style: static_style, ex_style: 0, x: INSET, y: 297, w: 140, h: 18, id: 0, font: FontKind::Label },
             ControlSpec { class: w!("EDIT"), text: String::new(), style: edit, ex_style: 0, x: COL_X + 1, y: 293, w: 390, h: 26, id: IDC_OUTPUT, font: FontKind::Input },
             ControlSpec { class: w!("BUTTON"), text: "Browse…".into(), style: owner_btn, ex_style: 0, x: 596, y: 292, w: 96, h: 28, id: IDC_BROWSE, font: FontKind::Owner },
+            ControlSpec { class: w!("STATIC"), text: "Codec / FPS / Bitrate".into(), style: static_style, ex_style: 0, x: INSET, y: 333, w: 144, h: 18, id: 0, font: FontKind::Label },
+            ControlSpec { class: w!("BUTTON"), text: String::new(), style: owner_btn, ex_style: 0, x: COL_X, y: 328, w: 112, h: 28, id: IDC_CODEC, font: FontKind::Owner },
+            ControlSpec { class: w!("BUTTON"), text: String::new(), style: owner_btn, ex_style: 0, x: 316, y: 328, w: 96, h: 28, id: IDC_FPS, font: FontKind::Owner },
+            ControlSpec { class: w!("BUTTON"), text: String::new(), style: owner_btn, ex_style: 0, x: 420, y: 328, w: 140, h: 28, id: IDC_BITRATE, font: FontKind::Owner },
+            ControlSpec { class: w!("STATIC"), text: "Memory cap".into(), style: static_style, ex_style: 0, x: INSET, y: 369, w: 140, h: 18, id: 0, font: FontKind::Label },
+            ControlSpec { class: w!("BUTTON"), text: String::new(), style: owner_btn, ex_style: 0, x: COL_X, y: 364, w: 120, h: 28, id: IDC_MEMCAP, font: FontKind::Owner },
+            ControlSpec { class: w!("BUTTON"), text: "Save each game in its own subfolder".into(), style: owner_btn, ex_style: 0, x: 336, y: 367, w: 320, h: 22, id: IDC_SUBFOLDER, font: FontKind::Owner },
             // ---- 03 Audio ---------------------------------------------------------
-            ControlSpec { class: w!("BUTTON"), text: "Capture microphone".into(), style: owner_btn, ex_style: 0, x: COL_X, y: 384, w: 400, h: 22, id: IDC_MIC, font: FontKind::Owner },
-            ControlSpec { class: w!("STATIC"), text: "Microphone".into(), style: static_style, ex_style: 0, x: INSET, y: 417, w: 140, h: 18, id: 0, font: FontKind::Label },
-            ControlSpec { class: w!("BUTTON"), text: String::new(), style: owner_btn, ex_style: 0, x: COL_X, y: 412, w: 480, h: 28, id: IDC_MICDEV, font: FontKind::Owner },
-            ControlSpec { class: w!("STATIC"), text: "Microphone mode".into(), style: static_style, ex_style: 0, x: INSET, y: 453, w: 140, h: 18, id: 0, font: FontKind::Label },
-            ControlSpec { class: w!("BUTTON"), text: String::new(), style: owner_btn, ex_style: 0, x: COL_X, y: 448, w: 300, h: 28, id: IDC_MICMODE, font: FontKind::Owner },
-            ControlSpec { class: w!("STATIC"), text: "System audio".into(), style: static_style, ex_style: 0, x: INSET, y: 489, w: 140, h: 18, id: 0, font: FontKind::Label },
-            ControlSpec { class: w!("BUTTON"), text: String::new(), style: owner_btn, ex_style: 0, x: COL_X, y: 484, w: 300, h: 28, id: IDC_AUDIOMODE, font: FontKind::Owner },
-            ControlSpec { class: w!("STATIC"), text: "Excluded apps".into(), style: static_style, ex_style: 0, x: INSET, y: 524, w: 140, h: 18, id: 0, font: FontKind::Label },
-            ControlSpec { class: w!("STATIC"), text: "Used when system audio is “All except listed apps”.".into(), style: static_style, ex_style: 0, x: INSET, y: 542, w: 144, h: 32, id: IDC_HINT_EXCLUDE, font: FontKind::Hint },
-            ControlSpec { class: w!("LISTBOX"), text: cfg.audio_exclude.join("\r\n"), style: list_box, ex_style: 0, x: COL_X + 1, y: 525, w: 398, h: 52, id: IDC_EXCLUDE, font: FontKind::List },
-            ControlSpec { class: w!("BUTTON"), text: "Add app…".into(), style: owner_btn, ex_style: 0, x: 602, y: 524, w: 74, h: 25, id: IDC_EXCLUDE_ADD, font: FontKind::Owner },
-            ControlSpec { class: w!("BUTTON"), text: "Remove".into(), style: owner_btn, ex_style: 0, x: 602, y: 553, w: 74, h: 25, id: IDC_EXCLUDE_REM, font: FontKind::Owner },
+            ControlSpec { class: w!("BUTTON"), text: "Capture microphone".into(), style: owner_btn, ex_style: 0, x: COL_X, y: 384 + DY, w: 400, h: 22, id: IDC_MIC, font: FontKind::Owner },
+            ControlSpec { class: w!("STATIC"), text: "Microphone".into(), style: static_style, ex_style: 0, x: INSET, y: 417 + DY, w: 140, h: 18, id: 0, font: FontKind::Label },
+            ControlSpec { class: w!("BUTTON"), text: String::new(), style: owner_btn, ex_style: 0, x: COL_X, y: 412 + DY, w: 480, h: 28, id: IDC_MICDEV, font: FontKind::Owner },
+            ControlSpec { class: w!("STATIC"), text: "Microphone mode".into(), style: static_style, ex_style: 0, x: INSET, y: 453 + DY, w: 140, h: 18, id: 0, font: FontKind::Label },
+            ControlSpec { class: w!("BUTTON"), text: String::new(), style: owner_btn, ex_style: 0, x: COL_X, y: 448 + DY, w: 300, h: 28, id: IDC_MICMODE, font: FontKind::Owner },
+            ControlSpec { class: w!("STATIC"), text: "System audio".into(), style: static_style, ex_style: 0, x: INSET, y: 489 + DY, w: 140, h: 18, id: 0, font: FontKind::Label },
+            ControlSpec { class: w!("BUTTON"), text: String::new(), style: owner_btn, ex_style: 0, x: COL_X, y: 484 + DY, w: 300, h: 28, id: IDC_AUDIOMODE, font: FontKind::Owner },
+            ControlSpec { class: w!("STATIC"), text: "Excluded apps".into(), style: static_style, ex_style: 0, x: INSET, y: 524 + DY, w: 140, h: 18, id: 0, font: FontKind::Label },
+            ControlSpec { class: w!("STATIC"), text: "Used when system audio is “All except listed apps”.".into(), style: static_style, ex_style: 0, x: INSET, y: 542 + DY, w: 144, h: 32, id: IDC_HINT_EXCLUDE, font: FontKind::Hint },
+            ControlSpec { class: w!("LISTBOX"), text: cfg.audio_exclude.join("\r\n"), style: list_box, ex_style: 0, x: COL_X + 1, y: 525 + DY, w: 398, h: 52, id: IDC_EXCLUDE, font: FontKind::List },
+            ControlSpec { class: w!("BUTTON"), text: "Add app…".into(), style: owner_btn, ex_style: 0, x: 602, y: 524 + DY, w: 74, h: 25, id: IDC_EXCLUDE_ADD, font: FontKind::Owner },
+            ControlSpec { class: w!("BUTTON"), text: "Remove".into(), style: owner_btn, ex_style: 0, x: 602, y: 553 + DY, w: 74, h: 25, id: IDC_EXCLUDE_REM, font: FontKind::Owner },
             // ---- 04 Games ---------------------------------------------------------
-            ControlSpec { class: w!("STATIC"), text: "Allowlist".into(), style: static_style, ex_style: 0, x: INSET, y: 644, w: 70, h: 18, id: 0, font: FontKind::Label },
-            ControlSpec { class: w!("STATIC"), text: "Empty = any fullscreen game".into(), style: static_style, ex_style: 0, x: 112, y: 646, w: 180, h: 16, id: IDC_HINT_ALLOW, font: FontKind::Hint },
-            ControlSpec { class: w!("STATIC"), text: "Blocklist".into(), style: static_style, ex_style: 0, x: 376, y: 644, w: 70, h: 18, id: 0, font: FontKind::Label },
-            ControlSpec { class: w!("STATIC"), text: "Never captured".into(), style: static_style, ex_style: 0, x: 444, y: 646, w: 150, h: 16, id: IDC_HINT_BLOCK, font: FontKind::Hint },
-            ControlSpec { class: w!("LISTBOX"), text: cfg.allowlist.join("\r\n"), style: list_box, ex_style: 0, x: 45, y: 669, w: 232, h: 44, id: IDC_ALLOW, font: FontKind::List },
-            ControlSpec { class: w!("BUTTON"), text: "Add app…".into(), style: owner_btn, ex_style: 0, x: 284, y: 668, w: 72, h: 22, id: IDC_ALLOW_ADD, font: FontKind::Owner },
-            ControlSpec { class: w!("BUTTON"), text: "Remove".into(), style: owner_btn, ex_style: 0, x: 284, y: 692, w: 72, h: 22, id: IDC_ALLOW_REM, font: FontKind::Owner },
-            ControlSpec { class: w!("LISTBOX"), text: cfg.blocklist.join("\r\n"), style: list_box, ex_style: 0, x: 377, y: 669, w: 220, h: 44, id: IDC_BLOCK, font: FontKind::List },
-            ControlSpec { class: w!("BUTTON"), text: "Add app…".into(), style: owner_btn, ex_style: 0, x: 604, y: 668, w: 72, h: 22, id: IDC_BLOCK_ADD, font: FontKind::Owner },
-            ControlSpec { class: w!("BUTTON"), text: "Remove".into(), style: owner_btn, ex_style: 0, x: 604, y: 692, w: 72, h: 22, id: IDC_BLOCK_REM, font: FontKind::Owner },
+            ControlSpec { class: w!("STATIC"), text: "Allowlist".into(), style: static_style, ex_style: 0, x: INSET, y: 644 + DY, w: 70, h: 18, id: 0, font: FontKind::Label },
+            ControlSpec { class: w!("STATIC"), text: "Empty = any fullscreen game".into(), style: static_style, ex_style: 0, x: 112, y: 646 + DY, w: 180, h: 16, id: IDC_HINT_ALLOW, font: FontKind::Hint },
+            ControlSpec { class: w!("STATIC"), text: "Blocklist".into(), style: static_style, ex_style: 0, x: 376, y: 644 + DY, w: 70, h: 18, id: 0, font: FontKind::Label },
+            ControlSpec { class: w!("STATIC"), text: "Never captured".into(), style: static_style, ex_style: 0, x: 444, y: 646 + DY, w: 150, h: 16, id: IDC_HINT_BLOCK, font: FontKind::Hint },
+            ControlSpec { class: w!("LISTBOX"), text: cfg.allowlist.join("\r\n"), style: list_box, ex_style: 0, x: 45, y: 669 + DY, w: 232, h: 44, id: IDC_ALLOW, font: FontKind::List },
+            ControlSpec { class: w!("BUTTON"), text: "Add app…".into(), style: owner_btn, ex_style: 0, x: 284, y: 668 + DY, w: 72, h: 22, id: IDC_ALLOW_ADD, font: FontKind::Owner },
+            ControlSpec { class: w!("BUTTON"), text: "Remove".into(), style: owner_btn, ex_style: 0, x: 284, y: 692 + DY, w: 72, h: 22, id: IDC_ALLOW_REM, font: FontKind::Owner },
+            ControlSpec { class: w!("LISTBOX"), text: cfg.blocklist.join("\r\n"), style: list_box, ex_style: 0, x: 377, y: 669 + DY, w: 220, h: 44, id: IDC_BLOCK, font: FontKind::List },
+            ControlSpec { class: w!("BUTTON"), text: "Add app…".into(), style: owner_btn, ex_style: 0, x: 604, y: 668 + DY, w: 72, h: 22, id: IDC_BLOCK_ADD, font: FontKind::Owner },
+            ControlSpec { class: w!("BUTTON"), text: "Remove".into(), style: owner_btn, ex_style: 0, x: 604, y: 692 + DY, w: 72, h: 22, id: IDC_BLOCK_REM, font: FontKind::Owner },
             // ---- Bottom bar -------------------------------------------------------
-            ControlSpec { class: w!("BUTTON"), text: "Start ringclip when Windows starts".into(), style: owner_btn, ex_style: 0, x: PAD, y: 752, w: 420, h: 22, id: IDC_AUTOSTART, font: FontKind::Owner },
-            ControlSpec { class: w!("BUTTON"), text: "Save changes".into(), style: owner_btn, ex_style: 0, x: 444, y: 746, w: 136, h: 34, id: IDC_SAVE, font: FontKind::Owner },
-            ControlSpec { class: w!("BUTTON"), text: "Cancel".into(), style: owner_btn, ex_style: 0, x: 588, y: 746, w: 104, h: 34, id: IDC_CANCEL, font: FontKind::Owner },
+            ControlSpec { class: w!("BUTTON"), text: "Start ringclip when Windows starts".into(), style: owner_btn, ex_style: 0, x: PAD, y: 752 + DY, w: 420, h: 22, id: IDC_AUTOSTART, font: FontKind::Owner },
+            ControlSpec { class: w!("BUTTON"), text: "Save changes".into(), style: owner_btn, ex_style: 0, x: 444, y: 746 + DY, w: 136, h: 34, id: IDC_SAVE, font: FontKind::Owner },
+            ControlSpec { class: w!("BUTTON"), text: "Cancel".into(), style: owner_btn, ex_style: 0, x: 588, y: 746 + DY, w: 104, h: 34, id: IDC_CANCEL, font: FontKind::Owner },
         ];
+        let mut layouts: Vec<ControlLayout> = Vec::with_capacity(specs.len());
         for spec in &specs {
             let ctl = create_control(hwnd, hinstance.into(), spec);
             if let Some(ctl) = ctl {
+                layouts.push(ControlLayout {
+                    hwnd: ctl.0 as isize,
+                    x: spec.x,
+                    y: spec.y,
+                    w: spec.w,
+                    h: spec.h,
+                    id: spec.id,
+                    font: spec.font,
+                });
                 if spec.id == IDC_HOTKEY {
                     let old = SetWindowLongPtrW(
                         ctl,
@@ -1004,6 +1225,9 @@ unsafe fn build_controls(hwnd: HWND, cfg: &Config) {
                     MENU_OLD_PROC.store(old, Ordering::Relaxed);
                 }
             }
+        }
+        if let Ok(mut guard) = SETTINGS_LAYOUTS.lock() {
+            *guard = layouts;
         }
         // Fill the app lists from the config.
         fill_listbox(hwnd, IDC_EXCLUDE, &cfg.audio_exclude);
@@ -1033,6 +1257,28 @@ unsafe fn build_controls(hwnd: HWND, cfg: &Config) {
             .position(|&s| s == cfg.buffer_secs)
             .unwrap_or(1);
         set_choice_by_id(hwnd, IDC_BUFFER, buffer_index);
+        let codec_index = CODEC_CHOICES
+            .iter()
+            .position(|&c| c == cfg.codec)
+            .unwrap_or(0);
+        set_choice_by_id(hwnd, IDC_CODEC, codec_index);
+        let fps_index = FPS_CHOICES
+            .iter()
+            .position(|&f| f == cfg.fps)
+            .unwrap_or(0);
+        set_choice_by_id(hwnd, IDC_FPS, fps_index);
+        let bitrate_index = BITRATE_CHOICES
+            .iter()
+            .position(|&b| b == cfg.bitrate_kbps)
+            .unwrap_or(0);
+        set_choice_by_id(hwnd, IDC_BITRATE, bitrate_index);
+        let memcap_index = MEMCAP_CHOICES
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, mb)| (**mb as i32 - cfg.memory_cap_mb as i32).abs())
+            .map(|(i, _)| i)
+            .unwrap_or(2);
+        set_choice_by_id(hwnd, IDC_MEMCAP, memcap_index);
         set_choice_by_id(hwnd, IDC_MICDEV, mic_index);
         let mic_mode_index = MIC_MODES.iter().position(|&m| m == cfg.mic_mode).unwrap_or(0);
         set_choice_by_id(hwnd, IDC_MICMODE, mic_mode_index);
@@ -1053,6 +1299,7 @@ unsafe fn build_controls(hwnd: HWND, cfg: &Config) {
         // Checkbox states.
         set_check_by_id(hwnd, IDC_MIC, cfg.microphone);
         set_check_by_id(hwnd, IDC_DESKTOP, cfg.capture_desktop);
+        set_check_by_id(hwnd, IDC_SUBFOLDER, cfg.subfolder_per_game);
         set_check_by_id(hwnd, IDC_AUTOSTART, autostart::is_enabled());
         update_audio_controls(hwnd);
     }
@@ -1124,13 +1371,95 @@ unsafe fn update_audio_controls(hwnd: HWND) {
 // Parent-painted brand chrome
 // ---------------------------------------------------------------------------
 
+unsafe fn scale_rect(x: i32, y: i32, w: i32, h: i32, sx: f32, sy: f32) -> RECT {
+    RECT {
+        left: (x as f32 * sx).round() as i32,
+        top: (y as f32 * sy).round() as i32,
+        right: ((x + w) as f32 * sx).round() as i32,
+        bottom: ((y + h) as f32 * sy).round() as i32,
+    }
+}
+
+unsafe fn layout_settings_controls(hwnd: HWND, cw: i32, ch: i32) {
+    if cw <= 0 || ch <= 0 {
+        return;
+    }
+    if let Ok(mut s) = SETTINGS_SIZE.lock() {
+        *s = (cw, ch);
+    }
+    let sx = cw as f32 / CLIENT_W as f32;
+    let sy = ch as f32 / CLIENT_H as f32;
+    let sf = sx.min(sy).clamp(0.65, 2.5);
+    let new_fonts = ensure_scaled_fonts(sf);
+    unsafe {
+        let Ok(guard) = SETTINGS_LAYOUTS.lock() else {
+            return;
+        };
+        if guard.is_empty() {
+            return;
+        }
+        let hdwp = BeginDeferWindowPos(guard.len() as i32).ok();
+        let mut current = hdwp;
+        for item in guard.iter() {
+            let child = HWND(item.hwnd as *mut _);
+            if !IsWindow(Some(child)).as_bool() {
+                continue;
+            }
+            let x = (item.x as f32 * sx).round() as i32;
+            let y = (item.y as f32 * sy).round() as i32;
+            let w = (item.w as f32 * sx).round().max(1.0) as i32;
+            let h = (item.h as f32 * sy).round().max(1.0) as i32;
+            if let Some(dwp) = current {
+                current = DeferWindowPos(
+                    dwp,
+                    child,
+                    None,
+                    x,
+                    y,
+                    w,
+                    h,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+                .ok();
+            } else {
+                let _ = SetWindowPos(child, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            if let Some(fonts) = new_fonts {
+                let font = match item.font {
+                    FontKind::Label => fonts.label,
+                    FontKind::Hint => fonts.hint,
+                    FontKind::Input => fonts.input,
+                    FontKind::List => fonts.list,
+                    FontKind::Owner => 0,
+                };
+                if font != 0 {
+                    set_ctl_font(child, font);
+                }
+            }
+            // Keep list row height scaled proportionally with the window.
+            if matches!(item.id, IDC_EXCLUDE | IDC_ALLOW | IDC_BLOCK) {
+                let row_h = (LIST_ITEM_H as f32 * sf).round().max(16.0) as usize;
+                SendMessageW(child, LB_SETITEMHEIGHT, Some(WPARAM(0)), Some(LPARAM(row_h as isize)));
+            }
+        }
+        if let Some(dwp) = current {
+            let _ = EndDeferWindowPos(dwp);
+        }
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
 unsafe fn paint_settings(hwnd: HWND) {
     unsafe {
         let mut ps = PAINTSTRUCT::default();
         let dc = BeginPaint(hwnd, &mut ps);
-        let fonts = ui_fonts();
-        let w = CLIENT_W;
-        let h = CLIENT_H;
+        let mut client = RECT::default();
+        let _ = GetClientRect(hwnd, &mut client);
+        let w = (client.right - client.left).max(1);
+        let h = (client.bottom - client.top).max(1);
+        let sx = w as f32 / CLIENT_W as f32;
+        let sy = h as f32 / CLIENT_H as f32;
+        let fonts = active_fonts();
         brand::fill_rect(
             dc,
             RECT {
@@ -1142,40 +1471,22 @@ unsafe fn paint_settings(hwnd: HWND) {
             brand::DEEP_INK,
         );
         // Vermilion signal rule on the top edge.
+        // Top Vermilion rule (2 px brand mark).
         brand::fill_rect(
             dc,
             RECT {
                 left: 0,
                 top: 0,
                 right: w,
-                bottom: 3,
+                bottom: (2.0 * sy).round().max(2.0) as i32,
             },
             brand::VERMILION,
         );
-        // Eyebrow, editorial title, and short subtitle.
-        brand::draw_text(
-            dc,
-            "NOXES  /  RINGCLIP",
-            RECT {
-                left: PAD,
-                top: 8,
-                right: RIGHT,
-                bottom: 22,
-            },
-            brand::hgdi(fonts.eyebrow),
-            brand::MUTED,
-            DT_SINGLELINE.0 | DT_NOPREFIX.0 | DT_LEFT.0,
-            2,
-        );
+        // Editorial title and quiet subtitle.
         brand::draw_text(
             dc,
             "SETTINGS",
-            RECT {
-                left: PAD,
-                top: 16,
-                right: 400,
-                bottom: 52,
-            },
+            scale_rect(PAD, 12, 372, 38, sx, sy),
             brand::hgdi(fonts.title),
             brand::CHALK,
             DT_SINGLELINE.0 | DT_NOPREFIX.0 | DT_LEFT.0,
@@ -1183,58 +1494,34 @@ unsafe fn paint_settings(hwnd: HWND) {
         );
         brand::draw_text(
             dc,
-            "Capture, audio, and games.",
-            RECT {
-                left: w / 2,
-                top: 26,
-                right: RIGHT,
-                bottom: 46,
-            },
+            "Capture, audio, and games",
+            scale_rect(CLIENT_W / 2, 22, RIGHT - 36 - CLIENT_W / 2, 22, sx, sy),
             brand::hgdi(fonts.hint),
             brand::MUTED,
             TEXT_LINE | DT_RIGHT.0,
             0,
         );
-        // Carbon cards: raised surfaces with a thin Graphite border.
+        draw_title_close_button(
+            dc,
+            settings_close_rect(w, h),
+            SETTINGS_CLOSE_HOVER.load(Ordering::Relaxed),
+        );
+        // Carbon cards with calm Divider hairlines.
         for (x, y, cw, ch) in CARDS {
             brand::plate(
                 dc,
-                RECT {
-                    left: x,
-                    top: y,
-                    right: x + cw,
-                    bottom: y + ch,
-                },
+                scale_rect(x, y, cw, ch, sx, sy),
                 brand::CARBON,
-                Some(brand::GRAPHITE),
+                Some(brand::DIVIDER),
                 CARD_RADIUS,
             );
         }
-        // Numbered card titles: 01 / CLIP CONTROLS.
-        for (y, number, name) in SECTIONS {
-            brand::draw_text(
-                dc,
-                number,
-                RECT {
-                    left: INSET,
-                    top: y,
-                    right: INSET + 28,
-                    bottom: y + 22,
-                },
-                brand::hgdi(fonts.section),
-                brand::VERMILION,
-                DT_SINGLELINE.0 | DT_NOPREFIX.0 | DT_LEFT.0,
-                1,
-            );
+        // Clean card section headings (no numbered kicker noise).
+        for (y, _number, name) in SECTIONS {
             brand::draw_text(
                 dc,
                 name,
-                RECT {
-                    left: INSET + 28,
-                    top: y,
-                    right: RIGHT - 12,
-                    bottom: y + 22,
-                },
+                scale_rect(INSET, y, RIGHT - 12 - INSET, 22, sx, sy),
                 brand::hgdi(fonts.section),
                 brand::CHALK,
                 DT_SINGLELINE.0 | DT_NOPREFIX.0 | DT_LEFT.0,
@@ -1245,12 +1532,7 @@ unsafe fn paint_settings(hwnd: HWND) {
         brand::draw_text(
             dc,
             "Click a hotkey box, then press the keys.",
-            RECT {
-                left: 300,
-                top: 66,
-                right: RIGHT - 12,
-                bottom: 88,
-            },
+            scale_rect(300, 66, RIGHT - 12 - 300, 22, sx, sy),
             brand::hgdi(fonts.hint),
             brand::MUTED,
             TEXT_LINE | DT_RIGHT.0,
@@ -1258,28 +1540,31 @@ unsafe fn paint_settings(hwnd: HWND) {
         );
         // Frames for the edit and list controls (children sit 1 px inside).
         for (x, y, fw, fh) in FRAMES {
-            brand::frame(
-                dc,
-                RECT {
-                    left: x,
-                    top: y,
-                    right: x + fw,
-                    bottom: y + fh,
-                },
-                brand::GRAPHITE,
-                1,
-            );
+            brand::frame(dc, scale_rect(x, y, fw, fh, sx, sy), brand::GRAPHITE, 1);
         }
-        // Footer hairline above the bottom bar.
+        // Soft footer hairline above the bottom bar.
+        let line_y = ((740 + DY) as f32 * sy).round() as i32;
         brand::fill_rect(
             dc,
             RECT {
-                left: PAD,
-                top: 740,
-                right: RIGHT,
-                bottom: 741,
+                left: (PAD as f32 * sx).round() as i32,
+                top: line_y,
+                right: (RIGHT as f32 * sx).round() as i32,
+                bottom: line_y + 1,
+            },
+            brand::DIVIDER,
+        );
+        // 1 px Graphite frame around the borderless window.
+        brand::frame(
+            dc,
+            RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h,
             },
             brand::GRAPHITE,
+            1,
         );
         let _ = EndPaint(hwnd, &ps);
     }
@@ -1346,7 +1631,7 @@ unsafe fn draw_push_button(d: &DRAWITEMSTRUCT) {
         let focus = st & ODS_FOCUS.0 != 0;
         let primary = d.CtlID as i32 == IDC_SAVE;
         let label = get_text(d.hwndItem);
-        let fonts = ui_fonts();
+        let fonts = active_fonts();
         let font = if d.rcItem.bottom - d.rcItem.top <= 26 {
             fonts.button_small
         } else {
@@ -1421,7 +1706,7 @@ unsafe fn draw_choice(d: &DRAWITEMSTRUCT) {
                 right: d.rcItem.right - 24,
                 bottom: d.rcItem.bottom,
             },
-            brand::hgdi(ui_fonts().choice),
+            brand::hgdi(active_fonts().choice),
             if disabled {
                 brand::DISABLED
             } else {
@@ -1516,7 +1801,7 @@ unsafe fn draw_checkbox(d: &DRAWITEMSTRUCT) {
                 right: rc.right,
                 bottom: rc.bottom,
             },
-            brand::hgdi(ui_fonts().label),
+            brand::hgdi(active_fonts().label),
             if disabled {
                 brand::DISABLED
             } else {
@@ -1598,7 +1883,7 @@ unsafe fn draw_list_item(d: &DRAWITEMSTRUCT) {
                 right: rc.right - 4,
                 bottom: rc.bottom,
             },
-            brand::hgdi(ui_fonts().list),
+            brand::hgdi(active_fonts().list),
             if disabled {
                 brand::DISABLED
             } else {
@@ -1907,7 +2192,7 @@ unsafe fn open_app_picker(owner: HWND, apps: &[String]) -> Vec<String> {
                 windows::Win32::Graphics::Gdi::COLOR_3DFACE.0,
             );
         });
-        let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;
+        let style = WS_POPUP | WS_SYSMENU | WS_VISIBLE;
         let (win_w, win_h) =
             window_size_for_client(style, WINDOW_EX_STYLE(0), PICKER_CLIENT_W, PICKER_CLIENT_H);
         let title = wide("RINGCLIP — Add apps");
@@ -2018,20 +2303,6 @@ unsafe fn paint_picker(hwnd: HWND) {
         );
         brand::draw_text(
             dc,
-            "NOXES  /  RINGCLIP",
-            RECT {
-                left: PICKER_PAD,
-                top: 8,
-                right: w - PICKER_PAD,
-                bottom: 22,
-            },
-            brand::hgdi(fonts.eyebrow),
-            brand::MUTED,
-            DT_SINGLELINE.0 | DT_NOPREFIX.0 | DT_LEFT.0,
-            2,
-        );
-        brand::draw_text(
-            dc,
             "ADD APPS",
             RECT {
                 left: PICKER_PAD,
@@ -2052,7 +2323,7 @@ unsafe fn paint_picker(hwnd: HWND) {
                 right: w - PICKER_PAD,
                 bottom: 57,
             },
-            brand::GRAPHITE,
+            brand::DIVIDER,
         );
         brand::draw_text(
             dc,
@@ -2075,6 +2346,18 @@ unsafe fn paint_picker(hwnd: HWND) {
                 top: 88,
                 right: PICKER_PAD + 340,
                 bottom: 386,
+            },
+            brand::GRAPHITE,
+            1,
+        );
+        draw_title_close_button(dc, PICKER_CLOSE_RECT, PICKER_CLOSE_HOVER.load(Ordering::Relaxed));
+        brand::frame(
+            dc,
+            RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h,
             },
             brand::GRAPHITE,
             1,
@@ -2122,6 +2405,38 @@ unsafe extern "system" fn picker_proc(
                 LRESULT(0)
             }
             WM_ERASEBKGND => LRESULT(1),
+            WM_NCHITTEST => {
+                let mut pt = POINT {
+                    x: (lparam.0 & 0xFFFF) as i16 as i32,
+                    y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+                };
+                let _ = ScreenToClient(hwnd, &mut pt);
+                if pt_in_rect(PICKER_CLOSE_RECT, pt.x, pt.y) {
+                    LRESULT(HTCLIENT as isize)
+                } else if pt.y >= 0 && pt.y < 54 {
+                    LRESULT(HTCAPTION as isize)
+                } else {
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+            }
+            WM_MOUSEMOVE => {
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                update_close_hover(hwnd, PICKER_CLOSE_RECT, &PICKER_CLOSE_HOVER, pt_in_rect(PICKER_CLOSE_RECT, x, y));
+                LRESULT(0)
+            }
+            WM_MOUSELEAVE => {
+                update_close_hover(hwnd, PICKER_CLOSE_RECT, &PICKER_CLOSE_HOVER, false);
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN => {
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                if pt_in_rect(PICKER_CLOSE_RECT, x, y) {
+                    let _ = DestroyWindow(hwnd);
+                }
+                LRESULT(0)
+            }
             WM_CTLCOLORSTATIC => color_static(wparam, lparam),
             WM_CTLCOLORLISTBOX => color_listbox(wparam),
             WM_CTLCOLORBTN => color_btn(wparam, lparam, false),
@@ -2337,6 +2652,28 @@ unsafe fn save_settings(hwnd: HWND) -> bool {
         if let Some(&secs) = BUFFER_CHOICES.get(choice_index_by_id(hwnd, IDC_BUFFER)) {
             cfg.buffer_secs = secs;
         }
+        if let Some(&codec) = CODEC_CHOICES.get(choice_index_by_id(hwnd, IDC_CODEC)) {
+            cfg.codec = codec;
+        }
+        if let Some(&fps) = FPS_CHOICES.get(choice_index_by_id(hwnd, IDC_FPS)) {
+            cfg.fps = fps;
+        }
+        if let Some(&kbps) = BITRATE_CHOICES.get(choice_index_by_id(hwnd, IDC_BITRATE)) {
+            cfg.bitrate_kbps = kbps;
+        }
+        if let Some(&mb) = MEMCAP_CHOICES.get(choice_index_by_id(hwnd, IDC_MEMCAP)) {
+            cfg.memory_cap_mb = mb;
+        }
+        cfg.subfolder_per_game = get_check_by_id(hwnd, IDC_SUBFOLDER);
+        let mut win_rc = RECT::default();
+        if GetWindowRect(hwnd, &mut win_rc).is_ok() {
+            cfg.settings_bounds = Some([
+                win_rc.left,
+                win_rc.top,
+                win_rc.right - win_rc.left,
+                win_rc.bottom - win_rc.top,
+            ]);
+        }
         if let Ok(edit) = GetDlgItem(Some(hwnd), IDC_OUTPUT) {
             cfg.output_dir = get_text(edit).trim().to_string();
         }
@@ -2398,6 +2735,49 @@ unsafe fn show_error(owner: HWND, message: &str) {
     }
 }
 
+unsafe fn draw_title_close_button(dc: HDC, rc: RECT, hover: bool) {
+    unsafe {
+        if hover {
+            brand::fill_round(dc, rc, brand::VERMILION, RADIUS);
+        } else {
+            brand::fill_rect(dc, rc, brand::DEEP_INK);
+        }
+        let cx = (rc.left + rc.right) / 2;
+        let cy = (rc.top + rc.bottom) / 2;
+        let half = 5;
+        let color = if hover { brand::CHALK } else { brand::MUTED };
+        let pen = CreatePen(PS_SOLID, 2, COLORREF(color));
+        let old = SelectObject(dc, pen.into());
+        let _ = MoveToEx(dc, cx - half, cy - half, None);
+        let _ = LineTo(dc, cx + half, cy + half);
+        let _ = MoveToEx(dc, cx + half, cy - half, None);
+        let _ = LineTo(dc, cx - half, cy + half);
+        SelectObject(dc, old);
+        let _ = DeleteObject(pen.into());
+    }
+}
+
+fn pt_in_rect(rc: RECT, x: i32, y: i32) -> bool {
+    x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom
+}
+
+unsafe fn update_close_hover(hwnd: HWND, rc: RECT, state: &AtomicBool, inside: bool) {
+    unsafe {
+        if state.swap(inside, Ordering::Relaxed) != inside {
+            let _ = InvalidateRect(Some(hwnd), Some(&rc), false);
+            if inside {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = TrackMouseEvent(&mut tme);
+            }
+        }
+    }
+}
+
 unsafe extern "system" fn settings_proc(
     hwnd: HWND,
     msg: u32,
@@ -2411,6 +2791,103 @@ unsafe extern "system" fn settings_proc(
                 LRESULT(0)
             }
             WM_ERASEBKGND => LRESULT(1),
+            WM_NCCALCSIZE => {
+                // Keep WS_THICKFRAME resize/snap behavior with zero OS frame.
+                if wparam.0 != 0 {
+                    LRESULT(0)
+                } else {
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+            }
+            WM_GETMINMAXINFO => {
+                if lparam.0 != 0 {
+                    let info = &mut *(lparam.0 as *mut MINMAXINFO);
+                    info.ptMinTrackSize.x = MIN_CLIENT_W;
+                    info.ptMinTrackSize.y = MIN_CLIENT_H;
+                }
+                LRESULT(0)
+            }
+            WM_SIZE => {
+                let cw = (lparam.0 & 0xFFFF) as i16 as i32;
+                let ch = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                layout_settings_controls(hwnd, cw, ch);
+                LRESULT(0)
+            }
+            WM_NCHITTEST => {
+                let mut pt = POINT {
+                    x: (lparam.0 & 0xFFFF) as i16 as i32,
+                    y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+                };
+                let _ = ScreenToClient(hwnd, &mut pt);
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                let (cw, ch) = (rc.right - rc.left, rc.bottom - rc.top);
+                let left = pt.x < RESIZE_BORDER;
+                let right = pt.x >= cw - RESIZE_BORDER;
+                let top = pt.y < RESIZE_BORDER;
+                let bottom = pt.y >= ch - RESIZE_BORDER;
+                let corner_l = pt.x < RESIZE_CORNER;
+                let corner_r = pt.x >= cw - RESIZE_CORNER;
+                let corner_t = pt.y < RESIZE_CORNER;
+                let corner_b = pt.y >= ch - RESIZE_CORNER;
+                if (top && corner_l) || (left && corner_t) {
+                    return LRESULT(HTTOPLEFT as isize);
+                }
+                if (top && corner_r) || (right && corner_t) {
+                    return LRESULT(HTTOPRIGHT as isize);
+                }
+                if (bottom && corner_l) || (left && corner_b) {
+                    return LRESULT(HTBOTTOMLEFT as isize);
+                }
+                if (bottom && corner_r) || (right && corner_b) {
+                    return LRESULT(HTBOTTOMRIGHT as isize);
+                }
+                if left {
+                    return LRESULT(HTLEFT as isize);
+                }
+                if right {
+                    return LRESULT(HTRIGHT as isize);
+                }
+                if top {
+                    return LRESULT(HTTOP as isize);
+                }
+                if bottom {
+                    return LRESULT(HTBOTTOM as isize);
+                }
+                let close_rc = settings_close_rect(cw, ch);
+                let header_h = (52.0 * (ch as f32 / CLIENT_H as f32)).round() as i32;
+                if pt_in_rect(close_rc, pt.x, pt.y) {
+                    LRESULT(HTCLIENT as isize)
+                } else if pt.y >= 0 && pt.y < header_h {
+                    LRESULT(HTCAPTION as isize)
+                } else {
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+            }
+            WM_MOUSEMOVE => {
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let (cw, ch) = settings_client_size();
+                let close_rc = settings_close_rect(cw, ch);
+                update_close_hover(hwnd, close_rc, &SETTINGS_CLOSE_HOVER, pt_in_rect(close_rc, x, y));
+                LRESULT(0)
+            }
+            WM_MOUSELEAVE => {
+                let (cw, ch) = settings_client_size();
+                let close_rc = settings_close_rect(cw, ch);
+                update_close_hover(hwnd, close_rc, &SETTINGS_CLOSE_HOVER, false);
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN => {
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let (cw, ch) = settings_client_size();
+                let close_rc = settings_close_rect(cw, ch);
+                if pt_in_rect(close_rc, x, y) {
+                    let _ = DestroyWindow(hwnd);
+                }
+                LRESULT(0)
+            }
             // Labels (and read-only hotkey boxes) paint on the brand surfaces.
             WM_CTLCOLORSTATIC => color_static(wparam, lparam),
             WM_CTLCOLOREDIT => color_edit(wparam, lparam),
@@ -2476,7 +2953,26 @@ unsafe extern "system" fn settings_proc(
                 LRESULT(0)
             }
             WM_DESTROY => {
+                if let Ok(mut guard) = SETTINGS_LAYOUTS.lock() {
+                    guard.clear();
+                }
                 if let Some(shared) = shared_from(hwnd) {
+                    let mut win_rc = RECT::default();
+                    if GetWindowRect(hwnd, &mut win_rc).is_ok() {
+                        let bounds = [
+                            win_rc.left,
+                            win_rc.top,
+                            win_rc.right - win_rc.left,
+                            win_rc.bottom - win_rc.top,
+                        ];
+                        if shared.config.settings_bounds != Some(bounds)
+                            && bounds[2] >= MIN_CLIENT_W
+                            && bounds[3] >= MIN_CLIENT_H
+                        {
+                            shared.config.settings_bounds = Some(bounds);
+                            let _ = (shared.callbacks.on_save_settings)(shared.config.clone());
+                        }
+                    }
                     if shared.settings_hwnd == hwnd {
                         shared.settings_hwnd = HWND(std::ptr::null_mut());
                     }

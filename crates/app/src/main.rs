@@ -110,6 +110,46 @@ fn single_instance_guard() -> Option<InstanceGuard> {
     None
 }
 
+/// Finds the newest `.mp4` clip inside `dir` or one of its immediate subfolders.
+fn newest_clip_in(dir: &Path) -> Option<PathBuf> {
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    let mut check_dir = |folder: &Path| {
+        let Ok(entries) = std::fs::read_dir(folder) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let is_mp4 = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("mp4"));
+            if !is_mp4 {
+                continue;
+            }
+            let modified = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            if best.as_ref().is_none_or(|(t, _)| modified > *t) {
+                best = Some((modified, path));
+            }
+        }
+    };
+    check_dir(dir);
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let sub = entry.path();
+            if sub.is_dir() {
+                check_dir(&sub);
+            }
+        }
+    }
+    best.map(|(_, path)| path)
+}
+
 /// Opens a file or folder with its default Windows handler.
 fn open_path(path: &Path) {
     use windows::Win32::UI::Shell::ShellExecuteW;
@@ -197,19 +237,14 @@ fn run_tray() {
                 let path = last
                     .lock()
                     .map(|slot| slot.clone())
-                    .unwrap_or_else(|p| p.into_inner().clone());
+                    .unwrap_or_else(|p| p.into_inner().clone())
+                    .filter(|p| p.exists())
+                    .or_else(|| {
+                        let dir = cfg.read().map(|c| c.output_path()).unwrap_or_default();
+                        newest_clip_in(&dir)
+                    });
                 match path {
-                    Some(path) if path.exists() => open_path(&path),
-                    Some(path) => {
-                        tracing::warn!(path = %path.display(), "last clip file is missing");
-                        if let Some(n) = cell.get() {
-                            n.notify(
-                                NoticeKind::Warning,
-                                "ringclip",
-                                "The last clip file no longer exists.",
-                            );
-                        }
-                    }
+                    Some(path) => open_path(&path),
                     None => {
                         if let Some(n) = cell.get() {
                             n.notify(NoticeKind::Info, "ringclip", "No clip has been saved yet.");

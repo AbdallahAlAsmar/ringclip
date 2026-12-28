@@ -67,14 +67,17 @@ use windows::Win32::UI::Shell::{
     ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetCursorPos,
-    GetForegroundWindow, GetWindowRect, HWND_TOPMOST, IDC_ARROW, IsWindow, LoadCursorW,
-    MA_NOACTIVATE, PostMessageW, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_RBUTTONDOWN, WM_SETCURSOR, WM_TIMER, WINDOW_EX_STYLE, WS_CHILD, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    BS_DEFPUSHBUTTON, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    ES_AUTOHSCROLL, GWLP_USERDATA, GetClientRect, GetCursorPos, GetDlgItem, GetForegroundWindow,
+    GetMessageW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, HMENU, HWND_TOPMOST,
+    IDC_ARROW, IsWindow, LoadCursorW, MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage, SW_HIDE,
+    SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
+    WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR, WM_SIZE,
+    WM_TIMER, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WS_VISIBLE,
 };
 use windows::core::{GUID, PCWSTR, w};
 
@@ -83,6 +86,10 @@ const VIDEO_CLASS: &str = "RingClipVideoSurface";
 const OVERLAY_CLASS: &str = "RingClipPlayerOverlay";
 /// Posted by the keyboard hook thread when a hotkey capture finishes.
 const WM_APP_PANEL_CAPTURE: u32 = 0x8000 + 7;
+/// Posted when Esc is pressed while the clip menu is open.
+const WM_APP_PANEL_ESCAPE: u32 = 0x8000 + 8;
+/// Posted when a player keyboard shortcut is pressed while the player is open.
+const WM_APP_PANEL_KEY: u32 = 0x8000 + 9;
 /// Rows shown per page on the clip list.
 const MAX_ROWS: usize = 8;
 /// Timer that watches for outside clicks, drags and player state.
@@ -90,27 +97,24 @@ const TIMER_OUTSIDE: usize = 2;
 const OUTSIDE_POLL_MS: u32 = 40;
 
 // Shared spacing tokens (pixels at 96 DPI).
-const PAD_X: i32 = 20;
+const PAD_X: i32 = 22;
 const TOP_RULE: i32 = 2;
-const EYEBROW_Y: i32 = 16;
-const EYEBROW_H: i32 = 16;
-const TITLE_Y: i32 = 32;
-const TITLE_H: i32 = 36;
+const TITLE_Y: i32 = 20;
+const TITLE_H: i32 = 38;
 const FOOTER_H: i32 = 38;
-const RADIUS: i32 = 3;
+const RADIUS: i32 = 4;
 
 // Clip list geometry.
-const LIST_W: i32 = 540;
-const TOOLBAR_Y: i32 = 80;
+const LIST_W: i32 = 640;
+const TOOLBAR_Y: i32 = 68;
 const BTN_H: i32 = 34;
 const BTN_GAP: i32 = 8;
-const FILTER_Y: i32 = 124;
-const FILTER_H: i32 = 24;
-const ROWS_TOP_PLAIN: i32 = 128;
-const ROWS_TOP_FILTERED: i32 = 158;
-const ROW_H: i32 = 58;
-const EMPTY_H: i32 = 96;
-const INDEX_W: i32 = 32;
+const FILTER_Y: i32 = 112;
+const FILTER_H: i32 = 26;
+const ROWS_TOP_PLAIN: i32 = 116;
+const ROWS_TOP_FILTERED: i32 = 148;
+const ROW_H: i32 = 62;
+const EMPTY_H: i32 = 104;
 const ROW_BTN_W: i32 = 54;
 const ROW_BTN_H: i32 = 26;
 const ROW_BTN_GAP: i32 = 5;
@@ -120,21 +124,21 @@ const PAGE_BTN_GAP: i32 = 6;
 const MAX_FILTER_PILLS: usize = 5;
 
 // YouTube-style player geometry (exact 16:9 in normal mode).
-const PLAYER_W: i32 = 680;
+const PLAYER_W: i32 = 684;
 const VIDEO_X: i32 = PAD_X;
-const VIDEO_Y: i32 = 80;
+const VIDEO_Y: i32 = 68;
 const VIDEO_W: i32 = PLAYER_W - 2 * PAD_X; // 640
 const VIDEO_H: i32 = 360; // 640x360 = exact 16:9
 const INFO_Y: i32 = VIDEO_Y + VIDEO_H + 14;
 const PLAYER_H: i32 = INFO_Y + 46 + FOOTER_H + 8;
-const BAND_NORMAL_H: i32 = 74;
-const BAND_FULL_H: i32 = 96;
+const BAND_NORMAL_H: i32 = 82;
+const BAND_FULL_H: i32 = 108;
 const IDLE_HIDE_MS: u64 = 2500;
 
 // In-menu tabbed settings geometry.
 const SET_W: i32 = LIST_W;
-const SET_H: i32 = 508;
-const SET_TABS_Y: i32 = 78;
+const SET_H: i32 = 496;
+const SET_TABS_Y: i32 = 66;
 const SET_TABS_H: i32 = 32;
 const SET_BODY_Y: i32 = 126;
 const SET_ERROR_Y: i32 = SET_H - FOOTER_H - 64;
@@ -153,6 +157,7 @@ static OVERLAY_CLASS_ONCE: Once = Once::new();
 static PANEL_HWND: AtomicIsize = AtomicIsize::new(0);
 static CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static DIALOG_OPEN: AtomicBool = AtomicBool::new(false);
+static PLAYER_OPEN: AtomicBool = AtomicBool::new(false);
 static CAPTURE_OUTCOME: Mutex<Option<CaptureOutcome>> = Mutex::new(None);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -179,6 +184,7 @@ enum Hit {
     Settings,
     Filter(usize),
     Play(usize),
+    RowRename(usize),
     RowOpen(usize),
     RowFolder(usize),
     Delete(usize),
@@ -191,7 +197,11 @@ enum Hit {
     PlayerSeek,
     PlayerMute,
     PlayerVolBar,
+    PlayerSetIn,
+    PlayerSetOut,
+    PlayerTrimSave,
     PlayerOpen,
+    PlayerRename,
     PlayerFolder,
     PlayerDelete,
     PlayerFull,
@@ -363,6 +373,10 @@ struct Player {
     last_bucket: i64,
     /// Cursor x (panel client coords) while hovering or dragging the seek bar.
     seek_hover_x: Option<i32>,
+    /// Optional trim in-point (100 ns units).
+    trim_in: Option<i64>,
+    /// Optional trim out-point (100 ns units).
+    trim_out: Option<i64>,
 }
 
 struct Panel {
@@ -452,13 +466,47 @@ pub(crate) fn capture_key(vk: u32, alt_flag: bool) -> bool {
     true
 }
 
-pub(crate) fn request_close() {
+pub(crate) fn request_escape() {
     let raw = PANEL_HWND.load(Ordering::SeqCst);
     if raw != 0 {
         unsafe {
-            let _ = PostMessageW(Some(HWND(raw as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(
+                Some(HWND(raw as *mut _)),
+                WM_APP_PANEL_ESCAPE,
+                WPARAM(0),
+                LPARAM(0),
+            );
         }
     }
+}
+
+pub(crate) fn handle_player_key(vk: u32) -> bool {
+    if !PLAYER_OPEN.load(Ordering::SeqCst)
+        || CAPTURE_ACTIVE.load(Ordering::SeqCst)
+        || DIALOG_OPEN.load(Ordering::SeqCst)
+    {
+        return false;
+    }
+    let handled = matches!(
+        vk,
+        0x20 | 0x25 | 0x26 | 0x27 | 0x28 | 0x46 | 0x49 | 0x4D | 0x4F | 0xDB | 0xDD
+    );
+    if !handled {
+        return false;
+    }
+    let raw = PANEL_HWND.load(Ordering::SeqCst);
+    if raw == 0 {
+        return false;
+    }
+    unsafe {
+        let _ = PostMessageW(
+            Some(HWND(raw as *mut _)),
+            WM_APP_PANEL_KEY,
+            WPARAM(vk as usize),
+            LPARAM(0),
+        );
+    }
+    true
 }
 
 pub(crate) fn close() {
@@ -720,6 +768,11 @@ fn row_open_rect(top_y: i32, i: usize) -> RECT {
     )
 }
 
+fn row_rename_rect(top_y: i32, i: usize) -> RECT {
+    let open = row_open_rect(top_y, i);
+    button_rect(open.left - ROW_BTN_GAP - 56, open.top, 56, ROW_BTN_H)
+}
+
 fn page_prev_rect(height: i32) -> RECT {
     let y = height - FOOTER_H + (FOOTER_H - PAGE_BTN_H) / 2;
     let next_left = LIST_W - PAD_X - PAGE_BTN_W;
@@ -733,17 +786,37 @@ fn page_next_rect(height: i32) -> RECT {
 
 // Player below-video action bar rects (normal mode).
 fn player_delete_rect() -> RECT {
-    button_rect(PLAYER_W - PAD_X - 58, INFO_Y + 6, 58, 28)
+    button_rect(PLAYER_W - PAD_X - 54, INFO_Y + 6, 54, 28)
 }
 
 fn player_folder_rect() -> RECT {
     let d = player_delete_rect();
-    button_rect(d.left - 6 - 58, d.top, 58, 28)
+    button_rect(d.left - 5 - 52, d.top, 52, 28)
 }
 
 fn player_open_rect() -> RECT {
     let f = player_folder_rect();
-    button_rect(f.left - 6 - 58, f.top, 58, 28)
+    button_rect(f.left - 5 - 48, f.top, 48, 28)
+}
+
+fn player_rename_rect() -> RECT {
+    let o = player_open_rect();
+    button_rect(o.left - 5 - 56, o.top, 56, 28)
+}
+
+fn player_trim_save_rect() -> RECT {
+    let r = player_rename_rect();
+    button_rect(r.left - 17 - 48, r.top, 48, 28)
+}
+
+fn player_trim_out_rect() -> RECT {
+    let t = player_trim_save_rect();
+    button_rect(t.left - 4 - 46, t.top, 46, 28)
+}
+
+fn player_trim_in_rect() -> RECT {
+    let o = player_trim_out_rect();
+    button_rect(o.left - 4 - 42, o.top, 42, 28)
 }
 
 struct PlayerLayout {
@@ -770,7 +843,7 @@ fn player_layout(w: i32, h: i32, fullscreen: bool) -> PlayerLayout {
 
 /// Single YouTube-style overlay bar at the bottom of the video:
 /// full-width seek rail on top, crisp transport icons + inline volume slider
-/// + time readout + Clips/Fullscreen buttons below.
+/// + time readout + Back/Fullscreen buttons below.
 #[derive(Clone, Copy)]
 struct OverlayLayout {
     band: RECT,
@@ -798,33 +871,33 @@ fn overlay_band(video: RECT, fullscreen: bool) -> RECT {
 
 fn overlay_layout(video: RECT, fullscreen: bool) -> OverlayLayout {
     let band = overlay_band(video, fullscreen);
-    let inset = if fullscreen { 26 } else { 14 };
+    let inset = if fullscreen { 28 } else { 16 };
     let gap = if fullscreen { 10 } else { 6 };
-    let seek_cy = band.top + if fullscreen { 28 } else { 22 };
+    let seek_cy = band.top + if fullscreen { 32 } else { 26 };
     let seek = RECT {
         left: band.left + inset,
         top: seek_cy - 3,
         right: band.right - inset,
         bottom: seek_cy + 3,
     };
-    let row_h = if fullscreen { 40 } else { 32 };
-    let row_y = seek_cy + if fullscreen { 16 } else { 12 };
+    let row_h = if fullscreen { 42 } else { 34 };
+    let row_y = seek_cy + if fullscreen { 18 } else { 14 };
     let icon_w = if fullscreen { 40 } else { 32 };
     let mut x = band.left + inset;
     let prev = button_rect(x, row_y, icon_w, row_h);
     x += icon_w + gap;
-    let toggle = button_rect(x, row_y, icon_w + 6, row_h);
-    x += icon_w + 6 + gap;
+    let toggle = button_rect(x, row_y, icon_w + 8, row_h);
+    x += icon_w + 8 + gap;
     let next = button_rect(x, row_y, icon_w, row_h);
-    x += icon_w + gap + 4;
+    x += icon_w + gap + 6;
     let mute = button_rect(x, row_y, icon_w, row_h);
     x += icon_w + 4;
-    let vol_w = if fullscreen { 104 } else { 68 };
+    let vol_w = if fullscreen { 112 } else { 76 };
     let vol_bar = button_rect(x, row_y, vol_w, row_h);
-    x += vol_w + if fullscreen { 14 } else { 10 };
+    x += vol_w + if fullscreen { 22 } else { 16 };
 
     let full_w = if fullscreen { 44 } else { 34 };
-    let back_w = if fullscreen { 72 } else { 58 };
+    let back_w = if fullscreen { 84 } else { 68 };
     let full = button_rect(band.right - inset - full_w, row_y, full_w, row_h);
     let back = button_rect(full.left - gap - back_w, row_y, back_w, row_h);
     let time = RECT {
@@ -1009,6 +1082,18 @@ fn hit_player(p: &Panel, x: i32, y: i32) -> Option<Hit> {
         }
     }
     if !pl.fullscreen {
+        if in_rect(player_trim_in_rect(), x, y) {
+            return Some(Hit::PlayerSetIn);
+        }
+        if in_rect(player_trim_out_rect(), x, y) {
+            return Some(Hit::PlayerSetOut);
+        }
+        if in_rect(player_trim_save_rect(), x, y) {
+            return Some(Hit::PlayerTrimSave);
+        }
+        if in_rect(player_rename_rect(), x, y) {
+            return Some(Hit::PlayerRename);
+        }
         if in_rect(player_open_rect(), x, y) {
             return Some(Hit::PlayerOpen);
         }
@@ -1199,6 +1284,9 @@ fn hit_in_panel(p: &Panel, x: i32, y: i32) -> Option<Hit> {
             if in_rect(row_open_rect(top_y, i), x, y) {
                 return Some(Hit::RowOpen(i));
             }
+            if in_rect(row_rename_rect(top_y, i), x, y) {
+                return Some(Hit::RowRename(i));
+            }
             return Some(Hit::Play(i));
         }
     }
@@ -1301,6 +1389,12 @@ unsafe fn activate(hwnd: HWND, hit: Hit) {
                     open_player(hwnd, row, fidx, false);
                 }
             }
+            Hit::RowRename(i) => {
+                if let Some((row, _)) = row_at(i) {
+                    rename_clip_modal(hwnd, &row.path);
+                    rescan();
+                }
+            }
             Hit::RowOpen(i) => {
                 if let Some((row, _)) = row_at(i) {
                     close();
@@ -1315,6 +1409,7 @@ unsafe fn activate(hwnd: HWND, hit: Hit) {
             }
             Hit::Delete(i) => {
                 if let Some((row, _)) = row_at(i) {
+                    crate::thumbs::evict(&row.path);
                     if let Err(e) = std::fs::remove_file(&row.path) {
                         tracing::warn!(path = %row.path.display(), error = %e, "cannot delete clip");
                     }
@@ -1328,6 +1423,9 @@ unsafe fn activate(hwnd: HWND, hit: Hit) {
             Hit::PlayerNext => switch_clip(1),
             Hit::PlayerSeek | Hit::PlayerVolBar => {}
             Hit::PlayerMute => toggle_mute(),
+            Hit::PlayerSetIn => set_trim_point(hwnd, true),
+            Hit::PlayerSetOut => set_trim_point(hwnd, false),
+            Hit::PlayerTrimSave => save_trimmed_clip(hwnd),
             Hit::PlayerOpen => {
                 let path = player_path();
                 close();
@@ -1335,6 +1433,7 @@ unsafe fn activate(hwnd: HWND, hit: Hit) {
                     shell_open(&path);
                 }
             }
+            Hit::PlayerRename => rename_current_clip(hwnd),
             Hit::PlayerFolder => {
                 if let Some(path) = player_path() {
                     reveal_in_explorer(&path);
@@ -1551,6 +1650,7 @@ fn player_path() -> Option<PathBuf> {
 }
 
 fn stop_player() {
+    PLAYER_OPEN.store(false, Ordering::SeqCst);
     let player = PANEL.with(|slot| slot.borrow_mut().as_mut().and_then(|p| p.player.take()));
     if let Some(pl) = player {
         unsafe {
@@ -1588,6 +1688,7 @@ unsafe fn open_player(parent: HWND, row: Row, index: usize, fullscreen: bool) {
                         p.vol_dragging = false;
                     }
                 });
+                PLAYER_OPEN.store(true, Ordering::SeqCst);
                 layout_player_window(parent, fullscreen);
             }
             None => {
@@ -1727,6 +1828,8 @@ unsafe fn start_player(parent: HWND, row: &Row, index: usize) -> Option<Player> 
             last_activity: Instant::now(),
             last_bucket: i64::MIN,
             seek_hover_x: None,
+            trim_in: None,
+            trim_out: None,
         })
     }
 }
@@ -1782,9 +1885,9 @@ fn layout_player_window(hwnd: HWND, fullscreen: bool) {
             pl.overlay_visible = true;
             pl.last_activity = Instant::now();
             p.hover = None;
-            Some((pl.surface, pl.overlay, lay.video, band))
+            Some((pl.surface, pl.overlay, pl.media.clone(), lay.video, band))
         });
-        if let Some((surface, overlay, v, band)) = parts {
+        if let Some((surface, overlay, media, v, band)) = parts {
             let _ = SetWindowPos(
                 surface,
                 None,
@@ -1794,6 +1897,10 @@ fn layout_player_window(hwnd: HWND, fullscreen: bool) {
                 v.bottom - v.top,
                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
+            // Tell MFPlay/EVR to resize its video backbuffer to the new window
+            // size so fullscreen renders at native resolution instead of
+            // stretching the initial 640x360 buffer.
+            let _ = media.UpdateVideo();
             let mut rc = RECT::default();
             let _ = GetWindowRect(hwnd, &mut rc);
             let _ = SetWindowPos(
@@ -1824,6 +1931,440 @@ fn toggle_fullscreen() {
     });
     if let Some((hwnd, fullscreen)) = state {
         layout_player_window(hwnd, fullscreen);
+    }
+}
+
+fn set_trim_point(hwnd: HWND, is_in: bool) {
+    let changed = PANEL.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let p = guard.as_mut()?;
+        let pl = p.player.as_mut()?;
+        if is_in {
+            pl.trim_in = Some(pl.pos.max(0));
+            if pl.trim_out.is_some_and(|o| o <= pl.pos) {
+                pl.trim_out = None;
+            }
+        } else {
+            pl.trim_out = Some(pl.pos.max(0));
+            if pl.trim_in.is_some_and(|i| i >= pl.pos) {
+                pl.trim_in = None;
+            }
+        }
+        Some(())
+    });
+    if changed.is_some() {
+        paint_overlay();
+        invalidate_panel(hwnd);
+    }
+}
+
+fn next_trimmed_path(src: &Path) -> PathBuf {
+    let parent = src.parent().unwrap_or_else(|| Path::new("."));
+    let stem = src
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("clip");
+    let first = parent.join(format!("{stem}_trim.mp4"));
+    if !first.exists() {
+        return first;
+    }
+    let mut n = 2usize;
+    loop {
+        let cand = parent.join(format!("{stem}_trim_{n}.mp4"));
+        if !cand.exists() {
+            return cand;
+        }
+        n += 1;
+    }
+}
+
+fn save_trimmed_clip(hwnd: HWND) {
+    let req = PANEL.with(|slot| {
+        let guard = slot.borrow();
+        let p = guard.as_ref()?;
+        let pl = p.player.as_ref()?;
+        let a = pl.trim_in?;
+        let b = pl.trim_out?;
+        if b <= a {
+            return None;
+        }
+        Some((
+            pl.path.clone(),
+            (a / 10_000).max(0) as u64,
+            (b / 10_000).max(0) as u64,
+        ))
+    });
+    let Some((src, start_ms, end_ms)) = req else {
+        crate::overlay::show_toast(
+            crate::NoticeKind::Info,
+            "Set trim points first",
+            "Seek to start -> In, seek to end -> Out, then click Trim.",
+        );
+        return;
+    };
+    let dst = next_trimmed_path(&src);
+    match ringclip_muxer::trim_mp4(&src, &dst, start_ms, end_ms) {
+        Ok(summary) => {
+            let name = dst
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("trimmed.mp4");
+            let secs = summary.mux.movie_duration_ms as f64 / 1000.0;
+            crate::overlay::show_toast(
+                crate::NoticeKind::Info,
+                "Clip trimmed",
+                &format!("Saved {name} ({secs:.1} s)"),
+            );
+            PANEL.with(|slot| {
+                if let Some(p) = slot.borrow_mut().as_mut() {
+                    if let Some(pl) = p.player.as_mut() {
+                        pl.trim_in = None;
+                        pl.trim_out = None;
+                    }
+                    p.all_rows = rows_from_dir(&p.dir);
+                    rebuild_filters_and_view(p);
+                }
+            });
+            paint_overlay();
+            invalidate_panel(hwnd);
+        }
+        Err(e) => {
+            tracing::warn!(src = %src.display(), error = %e, "clip trim failed");
+            crate::overlay::show_toast(
+                crate::NoticeKind::Error,
+                "Trim failed",
+                &e.to_string(),
+            );
+        }
+    }
+}
+
+fn sanitize_clip_stem(input: &str) -> String {
+    let trimmed = input
+        .trim()
+        .trim_end_matches(['.', ' ']);
+    let stem = trimmed
+        .strip_suffix(".mp4")
+        .or_else(|| trimmed.strip_suffix(".MP4"))
+        .unwrap_or(trimmed);
+    stem.chars()
+        .filter(|c| !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+const RENAME_CLASS: &str = "RingClipRenameDialog";
+const IDC_RENAME_EDIT: i32 = 401;
+const IDC_RENAME_OK: i32 = 402;
+const IDC_RENAME_CANCEL: i32 = 403;
+
+static RENAME_DONE: AtomicBool = AtomicBool::new(false);
+static RENAME_VALUE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+unsafe extern "system" fn rename_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let dc = BeginPaint(hwnd, &mut ps);
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                brand::plate(dc, rc, brand::DEEP_INK, Some(brand::GRAPHITE), 0);
+                brand::fill_rect(dc, RECT { left: 0, top: 0, right: rc.right, bottom: 3 }, brand::VERMILION);
+                let f_title = brand::font(Face::DisplayBold, 18);
+                brand::draw_text(
+                    dc,
+                    "RENAME CLIP",
+                    RECT { left: 16, top: 12, right: rc.right - 16, bottom: 34 },
+                    brand::hgdi(f_title),
+                    brand::CHALK,
+                    LINE | DT_LEFT.0,
+                    1,
+                );
+                let _ = DeleteObject(brand::hgdi(f_title));
+                brand::frame(dc, RECT { left: 16, top: 44, right: rc.right - 16, bottom: 72 }, brand::GRAPHITE, 1);
+                let _ = EndPaint(hwnd, &ps);
+                LRESULT(0)
+            }
+            WM_ERASEBKGND => LRESULT(1),
+            WM_COMMAND => {
+                let id = (wparam.0 & 0xFFFF) as i32;
+                if id == IDC_RENAME_OK {
+                    if let Ok(edit) = GetDlgItem(Some(hwnd), IDC_RENAME_EDIT) {
+                        let len = GetWindowTextLengthW(edit).max(0) as usize;
+                        let mut buf = vec![0u16; len + 1];
+                        let n = GetWindowTextW(edit, &mut buf).max(0) as usize;
+                        let text = String::from_utf16_lossy(&buf[..n.min(buf.len())]);
+                        if let Ok(mut slot) = RENAME_VALUE.lock() {
+                            *slot = Some(text);
+                        }
+                    }
+                    let _ = DestroyWindow(hwnd);
+                } else if id == IDC_RENAME_CANCEL {
+                    let _ = DestroyWindow(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_CLOSE => {
+                let _ = DestroyWindow(hwnd);
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                RENAME_DONE.store(true, Ordering::Relaxed);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+}
+
+unsafe fn rename_clip_modal(owner: HWND, path: &Path) -> Option<PathBuf> {
+    let old_stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+    let Ok(hinstance) = (unsafe { GetModuleHandleW(None) }) else {
+        return None;
+    };
+    let cls = wide(RENAME_CLASS);
+    static REG: Once = Once::new();
+    REG.call_once(|| {
+        let _ = register_class(pcwstr(&cls), Some(rename_proc), hinstance, -1);
+    });
+    if let Ok(mut slot) = RENAME_VALUE.lock() {
+        *slot = None;
+    }
+    RENAME_DONE.store(false, Ordering::Relaxed);
+    DIALOG_OPEN.store(true, Ordering::SeqCst);
+    let dw = 360;
+    let dh = 124;
+    let mut orc = RECT::default();
+    let (dx, dy) = if unsafe { GetWindowRect(owner, &mut orc).is_ok() } {
+        (
+            orc.left + ((orc.right - orc.left) - dw) / 2,
+            orc.top + ((orc.bottom - orc.top) - dh) / 2,
+        )
+    } else {
+        (200, 200)
+    };
+    let Ok(dlg) = (unsafe {
+        CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            pcwstr(&cls),
+            w!("Rename clip"),
+            WS_POPUP | WS_VISIBLE,
+            dx,
+            dy,
+            dw,
+            dh,
+            Some(owner),
+            None,
+            Some(hinstance.into()),
+            None,
+        )
+    }) else {
+        DIALOG_OPEN.store(false, Ordering::SeqCst);
+        return None;
+    };
+    unsafe {
+        let edit_txt = wide(&old_stem);
+        let _ = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("EDIT"),
+            pcwstr(&edit_txt),
+            WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | ES_AUTOHSCROLL as u32),
+            17,
+            45,
+            dw - 34,
+            26,
+            Some(dlg),
+            Some(HMENU(IDC_RENAME_EDIT as usize as *mut _)),
+            Some(hinstance.into()),
+            None,
+        );
+        let _ = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("BUTTON"),
+            w!("Save"),
+            WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | BS_DEFPUSHBUTTON as u32),
+            dw - 172,
+            82,
+            76,
+            28,
+            Some(dlg),
+            Some(HMENU(IDC_RENAME_OK as usize as *mut _)),
+            Some(hinstance.into()),
+            None,
+        );
+        let _ = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("BUTTON"),
+            w!("Cancel"),
+            WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0),
+            dw - 90,
+            82,
+            74,
+            28,
+            Some(dlg),
+            Some(HMENU(IDC_RENAME_CANCEL as usize as *mut _)),
+            Some(hinstance.into()),
+            None,
+        );
+        let _ = SetForegroundWindow(dlg);
+        let mut msg = MSG::default();
+        while !RENAME_DONE.load(Ordering::Relaxed) {
+            let r = GetMessageW(&mut msg, None, 0, 0);
+            if !r.as_bool() {
+                PostQuitMessage(msg.wParam.0 as i32);
+                break;
+            }
+            if msg.message == WM_KEYDOWN && msg.wParam.0 == 0x0D {
+                let _ = PostMessageW(Some(dlg), WM_COMMAND, WPARAM(IDC_RENAME_OK as usize), LPARAM(0));
+                continue;
+            }
+            if msg.message == WM_KEYDOWN && msg.wParam.0 == 0x1B {
+                let _ = DestroyWindow(dlg);
+                continue;
+            }
+            let _ = TranslateMessage(&msg);
+            let _ = DispatchMessageW(&msg);
+        }
+    }
+    DIALOG_OPEN.store(false, Ordering::SeqCst);
+    let new_raw = RENAME_VALUE.lock().ok().and_then(|mut s| s.take());
+    let new_raw = new_raw?;
+    let clean = sanitize_clip_stem(&new_raw);
+    if clean.is_empty() || clean == old_stem {
+        return None;
+    }
+    let target = path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(format!("{clean}.mp4"));
+    if target.exists() {
+        crate::overlay::show_toast(
+            crate::NoticeKind::Warning,
+            "Cannot rename",
+            "A clip with that name already exists.",
+        );
+        return None;
+    }
+    match std::fs::rename(path, &target) {
+        Ok(()) => {
+            crate::thumbs::evict(path);
+            crate::overlay::show_toast(
+                crate::NoticeKind::Info,
+                "Clip renamed",
+                &format!("{clean}.mp4"),
+            );
+            Some(target)
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "cannot rename clip");
+            crate::overlay::show_toast(
+                crate::NoticeKind::Error,
+                "Rename failed",
+                &e.to_string(),
+            );
+            None
+        }
+    }
+}
+
+fn rename_current_clip(hwnd: HWND) {
+    let saved = PANEL.with(|slot| {
+        let guard = slot.borrow();
+        let p = guard.as_ref()?;
+        let pl = p.player.as_ref()?;
+        let real = *p.filtered.get(pl.index)?;
+        let row = p.all_rows.get(real)?.clone();
+        Some((row, pl.index, pl.fullscreen, pl.pos, pl.dur))
+    });
+    let Some((old_row, index, fullscreen, saved_pos, saved_dur)) = saved else {
+        return;
+    };
+    // Release MFPlay's file handle before renaming on Windows.
+    stop_player();
+    let renamed = unsafe { rename_clip_modal(hwnd, &old_row.path) };
+    rescan();
+    let target_path = renamed.as_deref().unwrap_or(&old_row.path);
+    let reopen = PANEL.with(|slot| {
+        let guard = slot.borrow();
+        let p = guard.as_ref()?;
+        let fidx = p
+            .filtered
+            .iter()
+            .position(|&ri| p.all_rows.get(ri).is_some_and(|r| r.path == target_path))
+            .unwrap_or_else(|| index.min(p.filtered.len().saturating_sub(1)));
+        let real = *p.filtered.get(fidx)?;
+        Some((p.all_rows.get(real)?.clone(), fidx))
+    });
+    if let Some((row, fidx)) = reopen {
+        unsafe {
+            open_player(hwnd, row, fidx, fullscreen);
+            if saved_dur > 0 && saved_pos > 0 {
+                if let Some(media) = player_media() {
+                    seek_media(&media, saved_pos as f32 / saved_dur as f32);
+                }
+            }
+        }
+    }
+}
+
+fn seek_relative(delta_100ns: i64) {
+    let Some(media) = player_media() else {
+        return;
+    };
+    let (pos, dur) = unsafe { player_times(&media) };
+    if dur <= 0 {
+        return;
+    }
+    let target = (pos + delta_100ns).clamp(0, dur);
+    unsafe {
+        let mut pv: PROPVARIANT = std::mem::zeroed();
+        {
+            let inner = &mut *pv.Anonymous.Anonymous;
+            inner.vt = VT_I8;
+            inner.Anonymous.hVal = target;
+        }
+        let guid = GUID::from_u128(0);
+        let _ = media.SetPosition(&guid, &pv);
+    }
+    note_activity();
+    let hwnd = PANEL.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let p = guard.as_mut()?;
+        let pl = p.player.as_mut()?;
+        pl.pos = target;
+        Some(p.hwnd)
+    });
+    if let Some(hwnd) = hwnd {
+        paint_overlay();
+        invalidate_panel(hwnd);
+    }
+}
+
+fn dispatch_player_key(hwnd: HWND, vk: u32) {
+    match vk {
+        0x20 => toggle_playback(),          // Space
+        0x25 => seek_relative(-50_000_000), // Left  (-5s)
+        0x27 => seek_relative(50_000_000),  // Right (+5s)
+        0x26 => adjust_volume(0.05),        // Up    (+5%)
+        0x28 => adjust_volume(-0.05),       // Down  (-5%)
+        0x4D => toggle_mute(),              // M
+        0x46 => toggle_fullscreen(),        // F
+        0x49 => set_trim_point(hwnd, true), // I
+        0x4F => set_trim_point(hwnd, false),// O
+        0xDB => switch_clip(-1),            // [
+        0xDD => switch_clip(1),             // ]
+        _ => {}
     }
 }
 
@@ -1861,6 +2402,7 @@ fn delete_current_clip(hwnd: HWND) {
         return;
     };
     stop_player();
+    crate::thumbs::evict(&del_path);
     if let Err(e) = std::fs::remove_file(&del_path) {
         tracing::warn!(path = %del_path.display(), error = %e, "cannot delete clip");
     }
@@ -2547,6 +3089,8 @@ const LINE: u32 = DT_SINGLELINE.0 | DT_VCENTER.0 | DT_NOPREFIX.0;
 enum ButtonKind {
     Primary,
     Secondary,
+    Active,
+    Ghost,
     Danger,
 }
 
@@ -2580,6 +3124,24 @@ unsafe fn draw_button(
                 brand::GRAPHITE
             }),
             brand::CHALK,
+        ),
+        ButtonKind::Active => (
+            if hovered {
+                brand::CARBON_HOVER
+            } else {
+                brand::CARBON
+            },
+            Some(brand::VERMILION),
+            brand::CHALK,
+        ),
+        ButtonKind::Ghost => (
+            if hovered {
+                brand::CARBON_HOVER
+            } else {
+                brand::DEEP_INK
+            },
+            None,
+            if hovered { brand::CHALK } else { brand::MUTED },
         ),
         ButtonKind::Danger => (
             if hovered {
@@ -2785,6 +3347,22 @@ unsafe fn draw_fullscreen_icon(dc: HDC, cx: i32, cy: i32, s: i32, exit: bool, co
     }
 }
 
+unsafe fn draw_back_icon(dc: HDC, cx: i32, cy: i32, s: i32, color: u32) {
+    unsafe {
+        let pen = CreatePen(PS_SOLID, 2, COLORREF(color));
+        let old = SelectObject(dc, HGDIOBJ(pen.0));
+        let tip = cx - (s / 2).max(3);
+        let arm = (s / 2).max(3);
+        let _ = MoveToEx(dc, tip + arm, cy - arm, None);
+        let _ = LineTo(dc, tip, cy);
+        let _ = LineTo(dc, tip + arm, cy + arm);
+        let _ = MoveToEx(dc, tip, cy, None);
+        let _ = LineTo(dc, tip + s + 1, cy);
+        SelectObject(dc, old);
+        let _ = DeleteObject(pen.into());
+    }
+}
+
 unsafe fn paint_panel(hwnd: HWND) {
     unsafe {
         let mut ps = PAINTSTRUCT::default();
@@ -2807,30 +3385,6 @@ unsafe fn paint_panel(hwnd: HWND) {
 
             let fullscreen = p.player.as_ref().map(|pl| pl.fullscreen).unwrap_or(false);
             if !fullscreen {
-                brand::fill_rect(dc, RECT { left: PAD_X, top: EYEBROW_Y + 5, right: PAD_X + 6, bottom: EYEBROW_Y + 11 }, brand::VERMILION);
-                brand::draw_text(
-                    dc,
-                    "NOXES  /  RINGCLIP",
-                    RECT { left: PAD_X + 14, top: EYEBROW_Y, right: w - PAD_X, bottom: EYEBROW_Y + EYEBROW_H },
-                    brand::hgdi(p.fonts.eyebrow),
-                    brand::MUTED,
-                    LINE | DT_LEFT.0,
-                    2,
-                );
-                let top_right = if let Some(pl) = &p.player {
-                    format!("{:02} / {:02} CLIPS", pl.index + 1, p.filtered.len().max(1))
-                } else {
-                    format!("{:02} CLIPS", p.filtered.len())
-                };
-                brand::draw_text(
-                    dc,
-                    &top_right,
-                    RECT { left: w / 2, top: EYEBROW_Y, right: w - PAD_X, bottom: EYEBROW_Y + EYEBROW_H },
-                    brand::hgdi(p.fonts.eyebrow),
-                    brand::MUTED,
-                    LINE | DT_RIGHT.0,
-                    2,
-                );
                 let title = if p.player.is_some() {
                     "NOW PLAYING"
                 } else if let Some(st) = &p.settings {
@@ -2847,19 +3401,23 @@ unsafe fn paint_panel(hwnd: HWND) {
                     LINE | DT_LEFT.0,
                     1,
                 );
-                let close_hint = if p.menu_hotkey.is_empty() {
+                let top_right = if let Some(pl) = &p.player {
+                    format!("{:02} / {:02}", pl.index + 1, p.filtered.len().max(1))
+                } else if p.settings.is_some() {
                     "ESC  CLOSE".to_string()
+                } else if p.menu_hotkey.is_empty() {
+                    format!("{} CLIPS", p.filtered.len())
                 } else {
-                    format!("ESC  /  {}  CLOSE", p.menu_hotkey.to_uppercase())
+                    format!("{} CLIPS  ·  {}", p.filtered.len(), p.menu_hotkey.to_uppercase())
                 };
                 brand::draw_text(
                     dc,
-                    &close_hint,
-                    RECT { left: w / 2, top: TITLE_Y, right: w - PAD_X, bottom: TITLE_Y + TITLE_H },
+                    &top_right,
+                    RECT { left: w / 2, top: TITLE_Y + 2, right: w - PAD_X, bottom: TITLE_Y + TITLE_H },
                     brand::hgdi(p.fonts.eyebrow),
                     brand::MUTED,
                     LINE | DT_RIGHT.0,
-                    1,
+                    2,
                 );
             }
 
@@ -2897,7 +3455,11 @@ unsafe fn paint_list_view(dc: HDC, p: &Panel) {
                 label,
                 p.fonts.button,
                 p.hover == Some(hit),
-                if i == 0 { ButtonKind::Primary } else { ButtonKind::Secondary },
+                match i {
+                    0 => ButtonKind::Primary,
+                    1 => ButtonKind::Secondary,
+                    _ => ButtonKind::Ghost,
+                },
             );
         }
         if has_filters(p) {
@@ -2956,28 +3518,48 @@ unsafe fn paint_list_view(dc: HDC, p: &Panel) {
                 let y0 = top_y + vi as i32 * ROW_H;
                 let row_hover = matches!(
                     p.hover,
-                    Some(Hit::Play(j) | Hit::RowOpen(j) | Hit::RowFolder(j) | Hit::Delete(j))
-                        if j == vi
+                    Some(
+                        Hit::Play(j)
+                            | Hit::RowRename(j)
+                            | Hit::RowOpen(j)
+                            | Hit::RowFolder(j)
+                            | Hit::Delete(j)
+                    ) if j == vi
                 );
                 if row_hover {
                     brand::fill_rect(dc, RECT { left: 1, top: y0, right: LIST_W - 1, bottom: y0 + ROW_H }, brand::CARBON);
-                    brand::fill_rect(dc, RECT { left: 1, top: y0, right: 4, bottom: y0 + ROW_H }, brand::VERMILION);
                 }
-                let index = format!("{:02}", start + vi + 1);
-                brand::draw_text(
-                    dc,
-                    &index,
-                    RECT { left: PAD_X, top: y0 + 10, right: PAD_X + INDEX_W - 2, bottom: y0 + 30 },
-                    brand::hgdi(p.fonts.index),
-                    if row_hover { brand::VERMILION } else { brand::MUTED },
-                    (DT_LEFT | DT_SINGLELINE | DT_NOPREFIX).0,
-                    1,
-                );
-                let title_right = row_open_rect(top_y, vi).left - 10;
+                let thumb_w = 80;
+                let thumb_h = 45;
+                let thumb_x = PAD_X;
+                let thumb_y = y0 + (ROW_H - thumb_h) / 2;
+                let has_thumb = crate::thumbs::draw_thumb(dc, &row.path, thumb_x, thumb_y, thumb_w, thumb_h);
+                if !has_thumb {
+                    brand::plate(dc, button_rect(thumb_x, thumb_y, thumb_w, thumb_h), brand::CARBON_HOVER, Some(if row_hover { brand::VERMILION } else { brand::GRAPHITE }), 3);
+                    let index = format!("{:02}", start + vi + 1);
+                    brand::draw_text(
+                        dc,
+                        &index,
+                        button_rect(thumb_x, thumb_y, thumb_w, thumb_h),
+                        brand::hgdi(p.fonts.index),
+                        if row_hover { brand::VERMILION } else { brand::MUTED },
+                        LINE | DT_CENTER.0,
+                        1,
+                    );
+                } else {
+                    brand::frame(dc, button_rect(thumb_x, thumb_y, thumb_w, thumb_h), if row_hover { brand::VERMILION } else { brand::GRAPHITE }, 1);
+                }
+                let text_left = thumb_x + thumb_w + 14;
+                // Progressive disclosure: show full-width title at rest, reveal row actions on hover.
+                let title_right = if row_hover {
+                    row_rename_rect(top_y, vi).left - 12
+                } else {
+                    LIST_W - PAD_X
+                };
                 brand::draw_text(
                     dc,
                     &row.title,
-                    RECT { left: PAD_X + INDEX_W, top: y0 + 10, right: title_right, bottom: y0 + 29 },
+                    RECT { left: text_left, top: y0 + 11, right: title_right, bottom: y0 + 31 },
                     brand::hgdi(p.fonts.row_title),
                     brand::CHALK,
                     (DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS).0,
@@ -2986,20 +3568,25 @@ unsafe fn paint_list_view(dc: HDC, p: &Panel) {
                 brand::draw_text(
                     dc,
                     &row.meta,
-                    RECT { left: PAD_X + INDEX_W, top: y0 + 30, right: title_right, bottom: y0 + 46 },
+                    RECT { left: text_left, top: y0 + 32, right: title_right, bottom: y0 + 49 },
                     brand::hgdi(p.fonts.meta),
                     brand::MUTED,
                     (DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS).0,
                     0,
                 );
-                draw_button(dc, row_open_rect(top_y, vi), "Open", p.fonts.small_button, p.hover == Some(Hit::RowOpen(vi)), ButtonKind::Secondary);
-                draw_button(dc, row_folder_rect(top_y, vi), "Folder", p.fonts.small_button, p.hover == Some(Hit::RowFolder(vi)), ButtonKind::Secondary);
-                draw_button(dc, row_delete_rect(top_y, vi), "Delete", p.fonts.small_button, p.hover == Some(Hit::Delete(vi)), ButtonKind::Danger);
-                brand::fill_rect(dc, RECT { left: PAD_X, top: y0 + ROW_H - 1, right: LIST_W - PAD_X, bottom: y0 + ROW_H }, brand::GRAPHITE);
+                if row_hover {
+                    draw_button(dc, row_rename_rect(top_y, vi), "Rename", p.fonts.small_button, p.hover == Some(Hit::RowRename(vi)), ButtonKind::Ghost);
+                    draw_button(dc, row_open_rect(top_y, vi), "Open", p.fonts.small_button, p.hover == Some(Hit::RowOpen(vi)), ButtonKind::Ghost);
+                    draw_button(dc, row_folder_rect(top_y, vi), "Folder", p.fonts.small_button, p.hover == Some(Hit::RowFolder(vi)), ButtonKind::Ghost);
+                    draw_button(dc, row_delete_rect(top_y, vi), "Delete", p.fonts.small_button, p.hover == Some(Hit::Delete(vi)), ButtonKind::Danger);
+                }
+                if vi + 1 < end - start {
+                    brand::fill_rect(dc, RECT { left: PAD_X, top: y0 + ROW_H - 1, right: LIST_W - PAD_X, bottom: y0 + ROW_H }, brand::DIVIDER);
+                }
             }
         }
         let footer_top = p.height - FOOTER_H;
-        brand::fill_rect(dc, RECT { left: PAD_X, top: footer_top, right: LIST_W - PAD_X, bottom: footer_top + 1 }, brand::GRAPHITE);
+        brand::fill_rect(dc, RECT { left: PAD_X, top: footer_top, right: LIST_W - PAD_X, bottom: footer_top + 1 }, brand::DIVIDER);
         let paged = p.filtered.len() > MAX_ROWS;
         let info = if paged {
             let first = p.top + 1;
@@ -3051,7 +3638,7 @@ unsafe fn paint_player_view(dc: HDC, p: &Panel, pl: &Player) {
             1,
         );
         if !pl.fullscreen {
-            let text_right = player_open_rect().left - 12;
+            let text_right = player_trim_in_rect().left - 10;
             brand::draw_text(
                 dc,
                 &pl.title,
@@ -3061,24 +3648,64 @@ unsafe fn paint_player_view(dc: HDC, p: &Panel, pl: &Player) {
                 (DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS).0,
                 0,
             );
+            let meta_text = match (pl.trim_in, pl.trim_out) {
+                (Some(a), Some(b)) if b > a => {
+                    format!("{}  ·  Trim {} – {}", pl.meta, fmt_time(a), fmt_time(b))
+                }
+                (Some(a), None) => format!("{}  ·  In {}", pl.meta, fmt_time(a)),
+                (None, Some(b)) => format!("{}  ·  Out {}", pl.meta, fmt_time(b)),
+                _ => pl.meta.clone(),
+            };
             brand::draw_text(
                 dc,
-                &pl.meta,
+                &meta_text,
                 RECT { left: PAD_X, top: INFO_Y + 20, right: text_right, bottom: INFO_Y + 38 },
                 brand::hgdi(p.fonts.meta),
                 brand::MUTED,
                 (DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS).0,
                 0,
             );
-            draw_button(dc, player_open_rect(), "Open", p.fonts.small_button, p.hover == Some(Hit::PlayerOpen), ButtonKind::Secondary);
-            draw_button(dc, player_folder_rect(), "Folder", p.fonts.small_button, p.hover == Some(Hit::PlayerFolder), ButtonKind::Secondary);
+            let trim_ready = matches!((pl.trim_in, pl.trim_out), (Some(a), Some(b)) if b > a);
+            draw_button(
+                dc,
+                player_trim_in_rect(),
+                "In",
+                p.fonts.small_button,
+                p.hover == Some(Hit::PlayerSetIn),
+                if pl.trim_in.is_some() { ButtonKind::Active } else { ButtonKind::Secondary },
+            );
+            draw_button(
+                dc,
+                player_trim_out_rect(),
+                "Out",
+                p.fonts.small_button,
+                p.hover == Some(Hit::PlayerSetOut),
+                if pl.trim_out.is_some() { ButtonKind::Active } else { ButtonKind::Secondary },
+            );
+            draw_button(
+                dc,
+                player_trim_save_rect(),
+                "Trim",
+                p.fonts.small_button,
+                p.hover == Some(Hit::PlayerTrimSave),
+                if trim_ready { ButtonKind::Primary } else { ButtonKind::Secondary },
+            );
+            let div_x = player_rename_rect().left - 9;
+            brand::fill_rect(
+                dc,
+                RECT { left: div_x, top: player_rename_rect().top + 5, right: div_x + 1, bottom: player_rename_rect().bottom - 5 },
+                brand::DIVIDER,
+            );
+            draw_button(dc, player_rename_rect(), "Rename", p.fonts.small_button, p.hover == Some(Hit::PlayerRename), ButtonKind::Ghost);
+            draw_button(dc, player_open_rect(), "Open", p.fonts.small_button, p.hover == Some(Hit::PlayerOpen), ButtonKind::Ghost);
+            draw_button(dc, player_folder_rect(), "Folder", p.fonts.small_button, p.hover == Some(Hit::PlayerFolder), ButtonKind::Ghost);
             draw_button(dc, player_delete_rect(), "Delete", p.fonts.small_button, p.hover == Some(Hit::PlayerDelete), ButtonKind::Danger);
         }
         if let Some(footer_top) = lay.footer_top {
-            brand::fill_rect(dc, RECT { left: PAD_X, top: footer_top, right: p.w - PAD_X, bottom: footer_top + 1 }, brand::GRAPHITE);
+            brand::fill_rect(dc, RECT { left: PAD_X, top: footer_top, right: p.w - PAD_X, bottom: footer_top + 1 }, brand::DIVIDER);
             brand::draw_text(
                 dc,
-                "Click video to pause  ·  Scroll for volume  ·  Drag bar to seek",
+                "Space play  ·  ←/→ ±5s  ·  ↑/↓ vol  ·  M mute  ·  F full  ·  I/O trim  ·  [ / ] clip",
                 RECT { left: PAD_X, top: footer_top + 1, right: p.w - PAD_X, bottom: p.height - 1 },
                 brand::hgdi(p.fonts.micro),
                 brand::MUTED,
@@ -3103,6 +3730,8 @@ struct OverlayFrame {
     seeking: bool,
     vol_dragging: bool,
     seek_hover_x: Option<i32>,
+    trim_in: Option<i64>,
+    trim_out: Option<i64>,
     hover: Option<Hit>,
     font_small: isize,
     font_micro: isize,
@@ -3131,6 +3760,8 @@ fn overlay_frame() -> Option<OverlayFrame> {
             seeking: p.seeking,
             vol_dragging: p.vol_dragging,
             seek_hover_x: pl.seek_hover_x,
+            trim_in: pl.trim_in,
+            trim_out: pl.trim_out,
             hover: p.hover,
             font_small: p.fonts.small_button,
             font_micro: p.fonts.micro,
@@ -3186,7 +3817,7 @@ unsafe fn paint_overlay_frame(f: &OverlayFrame) {
         let pixels = bits as *mut u8;
         for y in 0..bh {
             let t = y as f32 / (bh - 1).max(1) as f32;
-            let alpha = (t * t * 238.0).round() as u32;
+            let alpha = (t.powf(1.35) * 244.0).round() as u32;
             for x in 0..bw {
                 let p = pixels.add(((y * bw + x) as usize) * 4);
                 if *p == 0 && *p.add(1) == 0 && *p.add(2) == 0 {
@@ -3279,6 +3910,31 @@ unsafe fn draw_overlay_controls(dc: HDC, f: &OverlayFrame, dx: i32, dy: i32) {
         if knob_x > seek.left {
             brand::fill_rect(dc, RECT { left: seek.left, top: cy - thick, right: knob_x, bottom: cy + thick }, brand::VERMILION);
         }
+        // Highlight active Trim [In..Out] range and draw Chalk ticks on the seek rail.
+        if f.dur > 0 {
+            if let (Some(a), Some(b)) = (f.trim_in, f.trim_out) {
+                if b > a {
+                    let x0 = seek.left + ((a as f32 / f.dur as f32).clamp(0.0, 1.0) * span as f32).round() as i32;
+                    let x1 = seek.left + ((b as f32 / f.dur as f32).clamp(0.0, 1.0) * span as f32).round() as i32;
+                    if x1 > x0 {
+                        brand::fill_rect(
+                            dc,
+                            RECT { left: x0, top: cy - thick - 1, right: x1, bottom: cy + thick + 1 },
+                            brand::VERMILION_DEEP,
+                        );
+                    }
+                }
+            }
+            for mark in [f.trim_in, f.trim_out].into_iter().flatten() {
+                let mf = (mark as f32 / f.dur as f32).clamp(0.0, 1.0);
+                let mx = seek.left + (mf * span as f32).round() as i32;
+                brand::fill_rect(
+                    dc,
+                    RECT { left: mx - 1, top: cy - thick - 5, right: mx + 1, bottom: cy + thick + 5 },
+                    brand::CHALK,
+                );
+            }
+        }
         let kr = if active_seek { if f.fullscreen { 8 } else { 7 } } else if f.fullscreen { 6 } else { 5 };
         let brush = CreateSolidBrush(COLORREF(if active_seek { brand::CHALK } else { brand::VERMILION }));
         let old_b = SelectObject(dc, HGDIOBJ(brush.0));
@@ -3348,26 +4004,51 @@ unsafe fn draw_overlay_controls(dc: HDC, f: &OverlayFrame, dx: i32, dy: i32) {
         SelectObject(dc, old_vb);
         let _ = DeleteObject(vbrush.into());
 
-        // Time readout.
-        let time_text = format!("{} / {}", fmt_time(f.pos), fmt_time(f.dur));
+        // Time readout (current time in Chalk, total duration in Muted, exact measured spacing).
+        let time_font = brand::hgdi(if f.fullscreen { f.font_small } else { f.font_micro });
+        let cur_text = fmt_time(f.pos);
+        let tot_text = format!(" / {}", fmt_time(f.dur));
+        let tr = shift(lay.time);
+        let cur_w = {
+            let old_f = SelectObject(dc, HGDIOBJ(time_font.0));
+            let cur_wstr = wide(&cur_text);
+            let mut sz = SIZE::default();
+            let _ = windows::Win32::Graphics::Gdi::GetTextExtentPoint32W(dc, &cur_wstr[..cur_wstr.len().saturating_sub(1)], &mut sz);
+            SelectObject(dc, old_f);
+            sz.cx.max(1)
+        };
         brand::draw_text(
             dc,
-            &time_text,
-            shift(lay.time),
-            brand::hgdi(if f.fullscreen { f.font_small } else { f.font_micro }),
+            &cur_text,
+            RECT { left: tr.left, top: tr.top, right: (tr.left + cur_w + 2).min(tr.right), bottom: tr.bottom },
+            time_font,
             brand::CHALK,
             LINE | DT_LEFT.0,
             0,
         );
-
-        // Right cluster: Clips (back) & Fullscreen icon.
-        draw_button(
+        brand::draw_text(
             dc,
-            shift(lay.back),
-            "Clips",
-            if f.fullscreen { f.font_small } else { f.font_micro },
-            f.hover == Some(Hit::PlayerBack),
-            ButtonKind::Secondary,
+            &tot_text,
+            RECT { left: (tr.left + cur_w).min(tr.right), top: tr.top, right: tr.right, bottom: tr.bottom },
+            time_font,
+            brand::MUTED,
+            LINE | DT_LEFT.0,
+            0,
+        );
+
+        // Right cluster: sleek Back button & Fullscreen icon.
+        let back = shift(lay.back);
+        draw_icon_bg(dc, back, f.hover == Some(Hit::PlayerBack), false);
+        let bcy = (back.top + back.bottom) / 2;
+        draw_back_icon(dc, back.left + if f.fullscreen { 16 } else { 13 }, bcy, if f.fullscreen { 7 } else { 6 }, brand::CHALK);
+        brand::draw_text(
+            dc,
+            "Back",
+            RECT { left: back.left + if f.fullscreen { 24 } else { 20 }, top: back.top, right: back.right - 4, bottom: back.bottom },
+            brand::hgdi(if f.fullscreen { f.font_small } else { f.font_micro }),
+            brand::CHALK,
+            LINE | DT_LEFT.0,
+            0,
         );
         let full = shift(lay.full);
         draw_icon_bg(dc, full, f.hover == Some(Hit::PlayerFull), false);
@@ -3763,13 +4444,34 @@ unsafe extern "system" fn video_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
     unsafe {
         match msg {
             WM_ERASEBKGND => LRESULT(1),
+            WM_SIZE => {
+                let media = PANEL.with(|slot| {
+                    slot.borrow()
+                        .as_ref()
+                        .and_then(|p| p.player.as_ref())
+                        .map(|pl| pl.media.clone())
+                });
+                if let Some(m) = media {
+                    let _ = m.UpdateVideo();
+                }
+                LRESULT(0)
+            }
             WM_PAINT => {
+                let media = PANEL.with(|slot| {
+                    slot.borrow()
+                        .as_ref()
+                        .and_then(|p| p.player.as_ref())
+                        .map(|pl| pl.media.clone())
+                });
                 let mut ps = PAINTSTRUCT::default();
                 let dc = BeginPaint(hwnd, &mut ps);
                 let mut rc = RECT::default();
                 let _ = GetWindowRect(hwnd, &mut rc);
                 brand::fill_rect(dc, button_rect(0, 0, (rc.right - rc.left).max(1), (rc.bottom - rc.top).max(1)), 0);
                 let _ = EndPaint(hwnd, &ps);
+                if let Some(m) = media {
+                    let _ = m.UpdateVideo();
+                }
                 LRESULT(0)
             }
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
@@ -4139,6 +4841,24 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
                 apply_capture_outcome();
                 LRESULT(0)
             }
+            WM_APP_PANEL_ESCAPE => {
+                let in_fullscreen = PANEL.with(|slot| {
+                    slot.borrow()
+                        .as_ref()
+                        .and_then(|p| p.player.as_ref())
+                        .is_some_and(|pl| pl.fullscreen)
+                });
+                if in_fullscreen {
+                    toggle_fullscreen();
+                } else {
+                    close();
+                }
+                LRESULT(0)
+            }
+            WM_APP_PANEL_KEY => {
+                dispatch_player_key(hwnd, wparam.0 as u32);
+                LRESULT(0)
+            }
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
             WM_MOUSEMOVE => {
                 let (x, y) = lparam_xy(lparam);
@@ -4469,6 +5189,8 @@ mod tests {
                 muted: false,
                 pos: 50_000_000,
                 dur: 120_000_000,
+                trim_in: None,
+                trim_out: None,
                 volume: 0.75,
                 seeking: false,
                 vol_dragging: false,

@@ -136,6 +136,8 @@ pub struct Config {
     pub capture_desktop: bool,
     /// Save each game in its own subfolder under the output folder.
     pub subfolder_per_game: bool,
+    /// Remembered Settings window bounds `[x, y, width, height]`.
+    pub settings_bounds: Option<[i32; 4]>,
     /// GitHub repository for automatic updates, for example `owner/ringclip`.
     /// Empty uses the repository that built the app (set by the release
     /// workflow); when both are empty, updates are off.
@@ -165,6 +167,7 @@ impl Default for Config {
             auto_detect_games: true,
             capture_desktop: false,
             subfolder_per_game: true,
+            settings_bounds: None,
             update_repo: String::new(),
         }
     }
@@ -206,6 +209,13 @@ impl Config {
         self.output_dir = self.output_dir.trim().to_string();
         self.microphone_device = self.microphone_device.trim().to_string();
         self.update_repo = self.update_repo.trim().to_string();
+        if let Some([x, y, w, h]) = self.settings_bounds {
+            if w < 540 || h < 600 || w > 4096 || h > 4096 {
+                self.settings_bounds = None;
+            } else {
+                self.settings_bounds = Some([x, y, w, h]);
+            }
+        }
         self.allowlist = normalize_names(std::mem::take(&mut self.allowlist));
         self.blocklist = normalize_names(std::mem::take(&mut self.blocklist));
         self.audio_exclude = normalize_names(std::mem::take(&mut self.audio_exclude));

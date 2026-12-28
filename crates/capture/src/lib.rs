@@ -464,7 +464,6 @@ impl DesktopCapture {
                 Ok(()) => {
                     // The duplicated desktop image never contains the cursor.
                     // Track its shape and position, then draw it when visible.
-                    let mut shape_changed = false;
                     if info.PointerShapeBufferSize > 0 {
                         if let Some(composer) = self.cursor.as_mut() {
                             match fetch_pointer_shape(
@@ -474,7 +473,6 @@ impl DesktopCapture {
                             ) {
                                 Ok(shape) => {
                                     composer.set_shape(&shape, &self.pointer_shape_buf);
-                                    shape_changed = true;
                                 }
                                 Err(e) => {
                                     tracing::debug!(error = %e, "GetFramePointerShape failed")
@@ -482,25 +480,10 @@ impl DesktopCapture {
                             }
                         }
                     }
-                    let prev_visible = self.pointer_visible;
-                    let prev_x = self.pointer_x;
-                    let prev_y = self.pointer_y;
                     if info.LastMouseUpdateTime != 0 || info.PointerShapeBufferSize > 0 {
                         self.pointer_visible = info.PointerPosition.Visible.as_bool();
                         self.pointer_x = info.PointerPosition.Position.x;
                         self.pointer_y = info.PointerPosition.Position.y;
-                    }
-                    let pointer_changed = shape_changed
-                        || self.pointer_visible != prev_visible
-                        || (self.pointer_visible
-                            && (self.pointer_x != prev_x || self.pointer_y != prev_y));
-                    // Pointer-only DXGI update with no new desktop pixels and
-                    // no visible cursor change: release and skip GPU copy.
-                    if info.LastPresentTime == 0 && info.AccumulatedFrames == 0 && !pointer_changed {
-                        drop(resource);
-                        let _ = duplication.ReleaseFrame();
-                        self.access_lost_streak = 0;
-                        return Ok(Grab::NoChange);
                     }
                     let copy_result =
                         copy_resource(&self.context, self.frame.as_ref(), resource.as_ref());

@@ -12,6 +12,7 @@ mod icon_data;
 mod overlay;
 mod panel;
 mod settings;
+mod thumbs;
 
 use hotkey_hook::{HotkeyHook, WM_APP_HOOK_HOTKEY, key_event};
 use ringclip_core::{Config, hotkey::parse_hotkey, is_self_elevated};
@@ -435,9 +436,13 @@ unsafe fn raw_input_slot(lparam: LPARAM) -> Option<u32> {
     }
     // RI_KEY_BREAK (bit 0) marks a key release.
     let down = kb.Flags & 0x01 == 0;
-    // Esc closes the non-activating clip menu (it never has focus).
+    // Esc exits fullscreen first, otherwise closes the clip menu.
     if down && kb.VKey == 0x1B && panel::is_open() {
-        panel::request_close();
+        panel::request_escape();
+        return None;
+    }
+    // Player keyboard shortcuts while watching a clip inside Alt+Z.
+    if down && panel::handle_player_key(kb.VKey as u32) {
         return None;
     }
     unsafe { key_event(kb.VKey as u32, down, false) }

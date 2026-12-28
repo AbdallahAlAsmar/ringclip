@@ -21,6 +21,9 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
+pub mod trim;
+pub use trim::{TrimSummary, trim_mp4};
+
 /// Movie timescale (milliseconds).
 const MOVIE_TIMESCALE: u32 = 1_000;
 /// Extra timescale factor for the video track: track timescale = fps_num * 1000.

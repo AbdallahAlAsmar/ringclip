@@ -32,6 +32,8 @@ pub(crate) const CARBON: u32 = 0x0026_2320; // #202326
 pub(crate) const CARBON_HOVER: u32 = 0x0031_2E2B; // #2B2E31
 /// Borders and dividers on dark surfaces.
 pub(crate) const GRAPHITE: u32 = 0x0048_4541; // #414548
+/// Subtle internal hairline for list row separators and soft rules.
+pub(crate) const DIVIDER: u32 = 0x002B_2825; // #25282B
 /// Light canvas and editorial panels.
 #[allow(dead_code)]
 pub(crate) const PAPER: u32 = 0x00CE_DCE2; // #E2DCCE

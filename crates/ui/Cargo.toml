@@ -8,5 +8,6 @@ rust-version.workspace = true
 [dependencies]
 ringclip-core.workspace = true
 ringclip-audio.workspace = true
+ringclip-muxer.workspace = true
 windows.workspace = true
 tracing.workspace = true

@@ -1551,13 +1551,18 @@ impl Engine {
                             self.notifier.set_status("ringclip - ready");
                             return SessionEnd::Stopped;
                         }
-                        Ok(EngineCommand::Flush) => flush_clip(
-                            &session,
-                            &self.config,
-                            &self.notifier,
-                            game_name.as_deref(),
-                            &self.last_clip,
-                        ),
+                        Ok(EngineCommand::Flush) => {
+                            let clip_game = game_name
+                                .as_deref()
+                                .or_else(|| self.current_game.as_ref().map(|g| g.exe.as_str()));
+                            flush_clip(
+                                &session,
+                                &self.config,
+                                &self.notifier,
+                                clip_game,
+                                &self.last_clip,
+                            );
+                        }
                         Ok(EngineCommand::ToggleRecording) => {
                             if self.manual_recording {
                                 self.manual_recording = false;

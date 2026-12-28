@@ -225,9 +225,13 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                     }
                     return CallNextHookEx(None, code, wparam, lparam);
                 }
-                // Esc closes the non-activating clip menu (it never has focus).
+                // Esc exits fullscreen first, otherwise closes the clip menu.
                 if down && kb.vkCode == 0x1B && crate::panel::is_open() {
-                    crate::panel::request_close();
+                    crate::panel::request_escape();
+                }
+                // Player keyboard shortcuts while watching a clip inside Alt+Z.
+                if down && crate::panel::handle_player_key(kb.vkCode) {
+                    return LRESULT(1);
                 }
                 if let Some(slot) = key_event(kb.vkCode, down, alt_flag) {
                     post_match(slot);

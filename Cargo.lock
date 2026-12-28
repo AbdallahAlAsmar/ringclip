@@ -110,7 +110,7 @@ dependencies = [
 
 [[package]]
 name = "ringclip-app"
-version = "0.2.7"
+version = "0.2.9"
 dependencies = [
  "embed-resource",
  "ringclip-audio",
@@ -129,7 +129,7 @@ dependencies = [
 
 [[package]]
 name = "ringclip-audio"
-version = "0.2.7"
+version = "0.2.9"
 dependencies = [
  "ringclip-core",
  "tracing",
@@ -138,7 +138,7 @@ dependencies = [
 
 [[package]]
 name = "ringclip-capture"
-version = "0.2.7"
+version = "0.2.9"
 dependencies = [
  "tracing",
  "windows",
@@ -146,7 +146,7 @@ dependencies = [
 
 [[package]]
 name = "ringclip-core"
-version = "0.2.7"
+version = "0.2.9"
 dependencies = [
  "serde",
  "serde_json",
@@ -156,7 +156,7 @@ dependencies = [
 
 [[package]]
 name = "ringclip-detector"
-version = "0.2.7"
+version = "0.2.9"
 dependencies = [
  "ringclip-core",
  "tracing",
@@ -165,7 +165,7 @@ dependencies = [
 
 [[package]]
 name = "ringclip-encoder"
-version = "0.2.7"
+version = "0.2.9"
 dependencies = [
  "ringclip-core",
  "tracing",
@@ -174,7 +174,7 @@ dependencies = [
 
 [[package]]
 name = "ringclip-muxer"
-version = "0.2.7"
+version = "0.2.9"
 dependencies = [
  "ringclip-core",
  "tracing",
@@ -182,10 +182,11 @@ dependencies = [
 
 [[package]]
 name = "ringclip-ui"
-version = "0.2.7"
+version = "0.2.9"
 dependencies = [
  "ringclip-audio",
  "ringclip-core",
+ "ringclip-muxer",
  "tracing",
  "windows",
 ]
